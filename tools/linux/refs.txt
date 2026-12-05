@@ -82,3 +82,4 @@ https://github.com/woreksami/ttpf-studio
 https://github.com/Ybucaille/nativ64
 https://github.com/zeozeozeo/rpf9
 https://github.com/zortos293/XSEmu
+https://github.com/nvdriver/nvdriver
