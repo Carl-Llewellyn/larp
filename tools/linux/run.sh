@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Runs the title under Wine + vkd3d-proton: the Linux counterpart of release/bin/launch.ps1.
+#
+#   tools/linux/run.sh [options] [-- title args...]
+#     --profile P        which staged build: release (default), diag, tracy, dev, or ship (release/bin as packed)
+#     --series-s         the title sees a Series S (default Series X)
+#     --intro            keep the intro video (otherwise -skipToIIS)
+#     --frame-rate N     30 | 40 | 60 (default 60)
+#     --stream-budget MB lower the title's streaming budget
+#     --gpu nvidia|amd   which card vkd3d-proton uses (default $LARP_GPU); amd turns on RADV's emulated RT
+#     --no-execute       map and bind only (larp run without --execute)
+#     --tracy            Tracy build (implies --profile tracy) and wait up to 30 s for the profiler
+#     --perf             sample with `perf record` (needs perf_event_paranoid <= 1); see profile.sh
+#     --samply           sample with samply (Firefox Profiler UI)
+#     --gdb              start under winedbg's gdb server (attach with the printed command)
+#     --larp-cmd CMD     larp sub-command other than `run` (e.g. translate, census); args after --
+# Extra LARP_* variables in the environment are passed through (e.g. LARP_LOG=debug LARP_GPU_TIMING=1).
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+
+profile=release series=x intro=0 rate=60 budget="" execute=1 tracy=0 sampler="" gdb=0 cmd=run
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --profile) profile="$2"; shift ;;
+        --series-s) series=s ;;
+        --intro) intro=1 ;;
+        --frame-rate) rate="$2"; shift ;;
+        --stream-budget) budget="$2"; shift ;;
+        --gpu) LARP_GPU="$2"; shift ;;
+        --no-execute) execute=0 ;;
+        --tracy) tracy=1; profile=tracy ;;
+        --perf) sampler=perf ;;
+        --samply) sampler=samply ;;
+        --gdb) gdb=1 ;;
+        --larp-cmd) cmd="$2"; shift ;;
+        --) shift; break ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        *) echo "unknown option $1" >&2; exit 1 ;;
+    esac
+    shift
+done
+
+if [ "$profile" = ship ]; then bin="$LARP_RELEASE/bin"; else bin="$LARP_WORK/bin-$profile"; fi
+[ -f "$bin/larp.exe" ] || { echo "no $bin/larp.exe: run tools/linux/build.sh $profile" >&2; exit 1; }
+"$(dirname "$0")/prefix.sh" >/dev/null
+
+winpath() { echo "Z:${1//\//\\}"; }
+mkdir -p "$LARP_WORK"/{cache,data,logs,profiles}
+
+# Only the switches set here or exported by the caller.
+export LARP_CACHE_DIR="$(winpath "$LARP_WORK/cache")"
+export LARP_DATA_DIR="$(winpath "$LARP_WORK/data")"
+export LARP_FRAME_RATE="$rate"
+export LARP_DLSS_PATH="$(winpath "$bin/dlss")"
+export LARP_FSR_PATH="$(winpath "$bin/fsr")"
+[ "$tracy" = 1 ] && export LARP_TRACY_WAIT="${LARP_TRACY_WAIT:-30}"
+
+# Wine / vkd3d-proton / DXVK.
+export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b;${WINEDLLOVERRIDES:-}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}" DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
+case "$LARP_GPU" in
+    nvidia) export VKD3D_FILTER_DEVICE_NAME="GTX 1080" DXVK_FILTER_DEVICE_NAME="GTX 1080"
+            export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 ;;
+    amd)    export VKD3D_FILTER_DEVICE_NAME="RX 5700" DXVK_FILTER_DEVICE_NAME="RX 5700"
+            export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}emulate_rt" ;;
+    *) echo "--gpu nvidia|amd" >&2; exit 1 ;;
+esac
+
+args=()
+if [ "$cmd" = run ]; then
+    title="$(larp_title_exe)"
+    args=(run "$(winpath "$title")")
+    [ "$execute" = 1 ] && args+=(--execute)
+    [ "$series" = s ] && args+=(--console series-s)
+    [ -n "$budget" ] && args+=(--stream-budget "$budget")
+    args+=(--)
+    [ "$intro" = 0 ] && args+=(-skipToIIS)
+    args+=("$@")
+else
+    args=("$cmd" "$@")
+fi
+
+stamp="$(date +%Y%m%d-%H%M%S)"
+log="$LARP_WORK/logs/play-$stamp.log"
+ln -sfn "$(basename "$log")" "$LARP_WORK/logs/play.log"
+{
+    echo "# $(date -Is) profile=$profile gpu=$LARP_GPU build=$(cat "$bin/BUILD.txt" 2>/dev/null || echo ?)"
+    echo "# larp.exe ${args[*]}"
+    env | grep -E '^(LARP_|VKD3D_|DXVK_|RADV_|WINE)' | sort | sed 's/^/# /'
+} > "$log"
+echo "log: $log"
+
+cd "$LARP_WORK"
+launch=("$WINE" "$bin/larp.exe" "${args[@]}")
+if [ "$gdb" = 1 ]; then
+    echo "gdb server: attach with  gdb -ex 'target extended-remote :2345'  (or tools/linux/attach.sh)"
+    launch=(winedbg --gdb --port 2345 --no-start "$bin/larp.exe" "${args[@]}")
+fi
+code=0
+case "$sampler" in
+    perf)
+        out="$LARP_WORK/profiles/perf-$stamp.data"
+        echo "perf: $out"
+        perf record -F "${PERF_FREQ:-999}" -g -o "$out" -- "${launch[@]}" >> "$log" 2>&1 || code=$? ;;
+    samply)
+        out="$LARP_WORK/profiles/samply-$stamp.json.gz"
+        echo "samply: $out"
+        samply record --save-only -o "$out" -- "${launch[@]}" >> "$log" 2>&1 || code=$? ;;
+    *)
+        "${launch[@]}" >> "$log" 2>&1 || code=$? ;;
+esac
+echo "exit $code (log $log)"
+exit $code
