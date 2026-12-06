@@ -15,8 +15,13 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 
-title="$(larp_title_exe)"
-id="$(cut -c1-12 "$LARP_WORK/title.sha256" 2>/dev/null || sha256sum "$title" | cut -c1-12)"
+# RE_BIN=/path/to/binary works on another target (e.g. the NVIDIA RM blob) instead of the title.
+if [ -n "${RE_BIN:-}" ]; then
+    title="$RE_BIN"; id="$(sha256sum "$title" | cut -c1-12)"; base0=0
+else
+    title="$(larp_title_exe)"; base0=0x140000000
+    id="$(cut -c1-12 "$LARP_WORK/title.sha256" 2>/dev/null || sha256sum "$title" | cut -c1-12)"
+fi
 R="$RE_DIR/$id"                         # on RE_HOST, same path inside ida-pool
 L="$LARP_WORK/re/$id"                   # local copy
 GBIN="/disk3/agent-stack/binaries/larp-$id"
@@ -69,7 +74,7 @@ stop)
          docker exec $RE_IDA_CONTAINER sh -c 'for p in \$(pgrep -f [i]da_daemon.py); do grep -qz IDA_ROOT=$R /proc/\$p/environ && kill \$p; done; true'" ;;
 decomp)
     shift
-    base=$(awk '/^# imagebase/{print $3}' "$L/$(basename "$title").functions.tsv" 2>/dev/null || echo 0x140000000)
+    base=$(awk '/^# imagebase/{print $3}' "$L/$(basename "$title").functions.tsv" 2>/dev/null || echo $base0)
     eas=(); for a in "$@"; do v=$((a)); [ "$v" -lt $((base)) ] && v=$((v + base)); eas+=("$(printf '0x%x' "$v")"); done
     running || "$0" start >&2
     rid="$(date +%s%N)-$$"
