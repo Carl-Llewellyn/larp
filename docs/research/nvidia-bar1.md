@@ -127,3 +127,20 @@ Decompiled nvflash64.exe 5.370 (RE id 25518098c3bc; binary at work/nvflash/dl/).
 
 ### Recovery caveat (unchanged by this)
 Flashing itself is safe: the card runs at its current 256 MiB BAR during the flash; the IFR change only takes effect at the next cold boot. The risk is that cold boot — a 16 GiB BAR could hang POST or the driver (as the live 16 GiB attempts did). Recovery from a POST hang still needs a hardware programmer. So the nvflash patch removes the programmer requirement for *flashing*, not necessarily for *recovery*.
+
+## Patched nvflash built (2026-12-05)
+
+Decompiled the Linux `nvflash-linux-x64` 5.867.0 on dfo1 (RE id 754693fb8f83, IDA+Hex-Rays). The cert gate is `sub_5559FA` (0x5559fa); legacy verifier is `sub_7D7A7C` (0x7d7a7c). Two code paths, both now neutered:
+
+- **Legacy path** (image type ∉ {15..27}, reached via `jne 555d78`): `v42 = sub_7D7A7C(...)`; `if (v42==8) abort; else if (v42!=1) return 0 /*write*/; else abort`.
+  - `0x1561e7` `74 1e` (je, ==8 abort) → `90 90`
+  - `0x1561ec` `74 7a` (je, ==1 abort) → `90 90`
+- **Early path** (image type ∈ {15..27}): `if (v14==0xFFFFFFFF) abort /*uncertified*/; else if (verify(...)==1) abort /*cert error*/; else -> Cert 2.0 PMU path`.
+  - `0x155b7b` `0f84 31020000` (je uncertified) → `90`×6
+  - `0x155b93` `0f84 67020000` (je cert error) → `90`×6
+- **Cert 2.0 "by PMU" path left untouched** — GPU-enforced, does not apply to Pascal. If a flash ever reaches it, that image isn't a legacy Pascal VBIOS and this approach wouldn't apply anyway.
+
+All four are conditional-jump NOPs: the verifier still runs fully (output params populated), only its abort decisions are ignored, so control always reaches the write.
+
+- Binary: `work/nvflash/dl/nvflash-linux-x64-nocert` (orig sha256 754693fb…, patched 06a06d83…). Kept out of src/ (tool artifact, not game-derived).
+- **Flashing is still gated on the recovery caveat above** — a programmer remains the safety net for a cold-boot POST hang after the IFR change.
