@@ -69,3 +69,17 @@ also be done from Linux (unbind, write via BAR0 `resource0` mmap, PCI remove + r
 `RE_BIN=work/nvrm/nv-kernel-580.196.07.o tools/linux/re.sh {status,start,decomp EA,pull}`; dfo1 dir
 `/home/carl/ida-share/larp/24c741bc9b37`, Ghidra program in `/projects/larp`. Local disassembly
 `work/nvrm/rm.disr` (objdump with relocations).
+
+## Result (2026-12-05): not possible on GP102 from software
+
+Tested on makwa's 1080 Ti with no driver bound, by writing one dword at a time into BAR1 and checking AER for Unsupported Request (UR):
+
+- **Strap override** (`0x10100c` part2=6, bit 31) and a root-port remove/rescan make the card *advertise* a 16 GiB BAR1. Linux assigns it, but the GPU accepts writes only below 256 MiB; everything above gets a UR.
+- **NVIDIA VSEC `0x610`:** with bit 11 set, the advertised BAR1 size is `4 GiB << ((0x610 >> 7) & 0xf)` (0x1801 = 4 GiB, 0x1901 = 16 GiB, 0x1c01 = 1 TiB). Without bit 11, the strap decides. Note that RM's own formula (`64 MiB << n`) differs.
+  - At 0x1901 the decode is still 256 MiB.
+  - At 0x1801 it is smaller still.
+- **`0x1708` stays 2** (64 MiB << 2 = 256 MiB) in every configuration, and writes to it are ignored. It is the real decode size, latched at reset (VBIOS devinit or a priv-protected path; Pascal VBIOS is signed).
+- **Making RM use a larger size**, via the VSEC path or a patch of the BAR1-size HAL (`_nv031084rm`) to use the OS BAR length, makes RM write a structure about 2 MiB below the BAR1 end. That write gets a UR, then RM dereferences NULL in `_nv027716rm` and the kernel hangs. Two host crashes, 18:55 and 19:09.
+- **Agrees with the NvStrapsReBar README:** Pascal "can enable a large BAR on the PCI bus" but the Windows driver crashes and the Linux driver ignores it.
+
+Conclusion: the 1080 Ti keeps a 256 MiB BAR1. The hardware decode, not the driver, is the limit. The driver patch was reverted.
