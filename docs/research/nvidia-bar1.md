@@ -20,6 +20,40 @@ new BAR size" on Pascal.
 - **Our blob**: `nv-kernel.o_binary` 580.196.07 (112 MB, symbols obfuscated `_nvNNNNNNrm`, ~59.5k functions).
   `kbusInitBar1_GM107` = `_nv039468rm` here (= `_nv039462rm` in 580.178.04: numbering shifted ~+6 in this area).
 
+## Found (2026-12-05, Hex-Rays on dfo1 + objdump with relocations; 580.196.07 numbering)
+
+The BAR sizes come from a chain of small HAL functions, not from Linux's PCI resource:
+
+| Function | What it is | Evidence |
+|---|---|---|
+| `_nv039605rm` | KernelBus PreInitLocked: HAL `+0x100` (init sizes), `_nv039382rm`, `_nv039381rm`, `_nv039340rm` | [D] |
+| `_nv039381rm` | `kbusDetermineBar1ApertureLength`: `apertureLength = KernelBus+0x558` (PCI BAR1 size), shrink-only `RMBar1ApertureSizeMB` | [D]+[S] |
+| `_nv039473rm` | `kbusInitBarsSize_KERNEL`: control `0x20801803` to physical RM | [A] |
+| `_nv057440rm` | handler of `0x20801803` (table `.rodata+0x4dab6c0`): copies count/sizes/bases from `GPU+0x1f88` (+0x50c/+0x550/+0x510) | [D] |
+| `_nv018536rm`, `_nv018537rm` | fill sizes once: `[0] = hal+680()`, **`[1] = hal+688(gpu) << 20`**, `[2] = hal+696(gpu) << 20` (`_nv018536rm` can also take them from a table via `_nv031156rm`) | [D] |
+| `_nv018480rm` | BIF HAL `+0x2b0` (= +688), **BAR1 size in MB**: if config `0x60c` bit 11 and `0x610` bit 11: `64 << ((cfg[0x610] >> 7) & 0xf)`; else `64 << gpuHal[+0x8c0](gpu)` | [A] |
+| `_nv018486rm` | `+0x2b8` (BAR2): `0x10100c` bit 23 ? 16 : 32 MB | [A] |
+| `_nv031084rm` | GPU HAL `+0x8c0` for old chips (default branch of `_nv005983rm`): `reg 0x1708 & 0xf` | [A]; nvdriver saw GV100 read 0x1708 |
+| `_nv031085rm` | same slot for Turing+ (mask `0x09f8ffe0`): config `0x88bc0` bits 8-12 minus 6 (ReBAR control) | [A] |
+| `_nv031082rm` | same slot for GA100/GH100/GB10x (mask `0xc06`): `return 2` (256 MB) | [A] |
+
+Live values on the 1080 Ti (sysfs config): extended capability `0x600` is NVIDIA's vendor-specific one;
+`0x60c = 0x1801` (bit 11 set), `0x610 = 0x1001` (bit 11 clear) → RM takes the fallback, `64 MB << (0x1708 & 0xf)`.
+BAR0 MMIO (`0x1708`, straps) could not be read: `IO_STRICT_DEVMEM` refuses mapping a BAR a driver owns.
+The encoding is the same as NvStrapsReBar's (size = 64 MB << n; stock n = 2).
+
+## What that means
+
+Two things must both hold for a larger BAR1:
+1. **Hardware**: the card decodes a larger BAR1 (strap override `0x101000` bits 14-15, `0x10100c` bits 20-22, bit 31,
+   before PCI enumeration; GP102 silicon does this, the Tesla P40 ships with a 32 GiB BAR1).
+2. **RM** computes the same size. Ways, cheapest first:
+   - `0x1708` already follows the strap override (then NvStrapsReBar's "not picked up" has another cause: check by
+     reading `0x1708` after an override, with the driver unbound);
+   - NVIDIA's VSEC: set `0x610` bit 11 and bits 7-10 = n (if writable) → RM's first path;
+   - binary patch of `_nv031084rm` (or `_nv018480rm`) in `nv-kernel.o_binary`, then DKMS rebuild. Must never claim
+     more than the hardware BAR, or mappings past it hang the GPU.
+
 ## Hypotheses to test (decompile `_nv0396xx` PreInitLocked + helpers)
 
 1. RM derives BAR1 size from the strap fields but a Pascal HAL caps or ignores part 2 (`0x10100c` bits 20-22).

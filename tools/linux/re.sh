@@ -51,13 +51,15 @@ ida-analyse)
 ghidra-import)
     i="$(img "${2:-}")"
     # Heap and threads sized for dfo1 (503 GB, 80 cores); GoT's run died of heap at the default.
-    rsh "docker exec -d -e MAXMEM=200G ghidra-mcp sh -c '/opt/ghidra/support/analyzeHeadless /projects/larp larp \
+    # /projects belongs to uid 1004, not the container's default user; the project folder must exist.
+    rsh "docker exec -u 1004 ghidra-mcp mkdir -p /projects/larp
+         docker exec -d -u 1004:1004 -e HOME=/tmp -e MAXMEM=200G ghidra-mcp sh -c '/opt/ghidra/support/analyzeHeadless /projects/larp larp \
         -import /binaries/larp-$id/$i -overwrite -max-cpu 48 > /projects/larp-import-$id-$i.log 2>&1'"
     echo "Ghidra import started; log in ghidra-mcp:/projects/larp-import-$id-$i.log (re.sh status)" ;;
 status)
     rsh "ls -la $R 2>/dev/null | grep -E '\\.(i64|exe|dll|tsv|log)\$'
          for f in $R/analyse-*.log; do [ -e \"\$f\" ] && { echo \"== \$f\"; tail -3 \"\$f\"; }; done
-         docker exec ghidra-mcp sh -c 'for f in /projects/larp-import-$id-*.log; do [ -e \"\$f\" ] && { echo \"== \$f\"; tail -3 \"\$f\"; }; done' 2>/dev/null
+         docker exec -u 1004 ghidra-mcp sh -c 'for f in /projects/larp-import-$id-*.log; do [ -e \"\$f\" ] && { echo \"== \$f\"; tail -3 \"\$f\"; }; done' 2>/dev/null
          echo \"decomp cached: \$(ls $R/decomp 2>/dev/null | wc -l)  queued: \$(ls $R/queue/*.req 2>/dev/null | wc -l)\"
          docker exec $RE_IDA_CONTAINER pgrep -fc '[i]da_daemon.py.*$R' 2>/dev/null | sed 's/^/daemon workers: /'" ;;
 start)
