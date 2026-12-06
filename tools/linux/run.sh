@@ -68,6 +68,11 @@ case "$LARP_GPU" in
             ;;   # RDNA1 has no RT hardware; radv_emulate_rt=true would emulate it (slow)
     *) echo "--gpu nvidia|amd" >&2; exit 1 ;;
 esac
+# The driver's own shader cache, per card, beside larp's (which is per card already: blobs-<device/driver/build>).
+# Sized for the title's ~85,000 pipelines: Mesa's default (1 GB) would evict mid-run and a baseline would compile.
+drvcache="$LARP_WORK/cache/driver-$LARP_GPU"; mkdir -p "$drvcache"
+export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$drvcache}" MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
+export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$drvcache}" __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-34359738368}"
 
 if [ -n "$sampler" ] && [ "$(cat /proc/sys/kernel/perf_event_paranoid)" -gt 1 ]; then
     echo "$sampler needs kernel.perf_event_paranoid <= 1 (now $(cat /proc/sys/kernel/perf_event_paranoid));" >&2
@@ -95,7 +100,7 @@ ln -sfn "$(basename "$log")" "$LARP_WORK/logs/play.log"
 {
     echo "# $(date -Is) profile=$profile gpu=$LARP_GPU build=$(cat "$bin/BUILD.txt" 2>/dev/null || echo ?)"
     echo "# larp.exe ${args[*]}"
-    env | grep -E '^(LARP_|VKD3D_|DXVK_|RADV_|WINE)' | sort | sed 's/^/# /'
+    env | grep -E "^(LARP_|VKD3D_|DXVK_|RADV_|MESA_|__GL_|WINE)" | sort | sed 's/^/# /'
 } > "$log"
 echo "log: $log"
 
