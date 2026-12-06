@@ -96,8 +96,9 @@ presentation through vkd3d-proton's `IDXGIVkSwapChainFactory` + SDL3. Write watc
 
 ## Remaining pass-1 repos
 
-- **SandBar**: title memory in VRAM via resizable BAR + D3D12 GPU upload heaps. Needs Win11 24H2 and the whole
-  VRAM visible through ReBAR. Neither makwa card has it (both BARs 256 MB on the X99 board). Not applicable.
+- **SandBar**: title memory in VRAM via resizable BAR + D3D12 GPU upload heaps. Since 2026-12-05 the 5700 XT has an
+  8 GB BAR (Above 4G Decoding on), so all VRAM is host-visible under RADV. Porting SandBar's model would mean vkd3d-proton's
+  GPU upload heaps; only for data the CPU mostly writes (CPU reads of VRAM over PCIe 3.0 are uncached). The 1080 Ti has no ReBAR.
 - **Scarlight** (pablogonz12): Linux/Proton/RADV fork, tested only on RX 9070 XT, Mesa 26.3.1 (our Mesa).
   `docs/hardware.md`: on RDNA1 (gfx1010) 669 of 751 programs compile; the 82 mesh programs need
   `VK_EXT_mesh_shader`, which RADV doesn't expose on RDNA1 (larp falls back, as on Pascal).

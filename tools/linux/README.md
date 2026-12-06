@@ -59,6 +59,6 @@ tools/linux/re.sh decomp 0x1234   # Hex-Rays via the daemon pool (RVA or EA)
 
 RX 5700 XT (RDNA1, 8 GB, RADV) is the development card: native wave64 like the console, an open driver we can
 patch, and it drives the display. The GTX 1080 Ti (Pascal, 11 GB, headless) is the comparison card and the one
-free for driver experiments. Neither has usable ray tracing or mesh shaders: larp's RT is off
+free for driver experiments. Resizable BAR is on for the 5700 XT (8 GB BAR; BIOS: Boot → Above 4G Decoding, ASUS X99-A/USB 3.1 BIOS 4101). Neither has usable ray tracing or mesh shaders: larp's RT is off
 (`LARP_HOST_RT=0`) and it falls back from mesh shaders. Use the Series S profile or a lower stream budget if 8 GB
 is tight. Reasons: `docs/research/refs-pass1.md`.
