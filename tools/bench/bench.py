@@ -332,6 +332,12 @@ def cmd_daemon(a):
                   (time.time(), j["run_id"]))
     log(f"daemon {os.getpid()} up")
     while True:
+        pause = BENCH / "pause"
+        if pause.exists():
+            STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True,
+                                          "paused": pause.read_text().strip()}))
+            time.sleep(5)
+            continue
         j = c.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
         if not j:
             STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True}))
