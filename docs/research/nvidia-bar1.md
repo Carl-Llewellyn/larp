@@ -93,3 +93,17 @@ Conclusion: the 1080 Ti keeps a 256 MiB BAR1. The hardware decode, not the drive
 - **The IFR script starts with RMW ops on the strap registers:** `0x82101002` (0x101000) and `0x8210100e` (0x10100c), each with mask `ffffffff` and value 0, so they're no-op placeholders. Setting `0x10100c` there (mask `ff8fffff`, value `0x80600000` for 16 GiB) would apply the strap during reset, before the decode size is latched. That is untested.
 - **IFR header word 3** (`0x65983842`) isn't a CRC32, dword sum or byte sum of the obvious ranges. It may be a hash or signature.
 - **Next:** compare against a Tesla P40 VBIOS IFR (TechPowerUp 231406, 86.02.23.00.01) to see how NVIDIA sets a large BAR1 on GP102.
+
+## P40 comparison (2026-12-05)
+
+The P40 VBIOS used is TechPowerUp 231406, 86.02.23.00.01, PG610 SKU 200, sha1 9909be84…. It is a full flash image beginning with `NVGI`.
+
+- **IFR header word 3 is the PCI subsystem ID, not a checksum:** P40 `0x11d910de`; 1080 Ti `0x65983842` = EVGA 3842:6598.
+- **Same 0x888-byte IFR in both.** Only 19 dwords differ:
+  - **`0x10100c` strap op:** P40 mask `0x7ffeffff`, value `0x80000000` (override bit 31 on, bit 16 cleared, size bits from board straps); 1080 Ti is a no-op.
+  - **Other register writes:** `0x10ebb8` (P40 0x10000), `0x13717c`, and config mirrors `0x88050` (2), `0x880f0`, `0x88084`, `0x88708`, plus `0x8c380` (P40 0x80000009).
+  - **Layout pointers:** `0x112b0`/`0x15f18`.
+  - **Falcon IMEM bytes:** two words at +0x4ec are the same bytes reordered (build variance).
+- **No integrity field found in the IFR.** Whether the PMU's signed devinit verifies the IFR region is unknown.
+- **Prepared, not flashed:** `work/vbios/gp102-flash-bar1-16g.bin` = backup with the `0x10100c` op set to mask `0x7f8fffff`, value `0x80600000` (override + part2=6 = 16 GiB). It differs in 4 bytes.
+- **Flashing needs** nvflash (it may refuse a modified Pascal image) or an external SPI programmer (CH341A + SOIC-8 clip). The programmer is also the recovery path.
