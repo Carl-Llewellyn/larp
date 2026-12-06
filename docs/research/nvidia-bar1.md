@@ -83,3 +83,13 @@ Tested on makwa's 1080 Ti with no driver bound, by writing one dword at a time i
 - **Agrees with the NvStrapsReBar README:** Pascal "can enable a large BAR on the PCI bus" but the Windows driver crashes and the Linux driver ignores it.
 
 Conclusion: the 1080 Ti keeps a 256 MiB BAR1. The hardware decode, not the driver, is the limit. The driver patch was reverted.
+
+## Lead: the VBIOS init-from-ROM (IFR) strap ops (2026-12-05)
+
+- **A secondary bus reset clears the strap override:** after it, `0x10100c` is back to `0x2013000` and the BAR is back to 256 MiB. The override can't be carried through a reset from the host.
+- **RM never writes `0x1708`.** The only matches are register-allowlist checks (`_nv031250rm`, `_nv031251rm`), debug prints, and a strided table in another unit.
+- **Tesla P40 (also GP102) reports a 32 GiB BAR1** under the same driver. The chip and RM support large BAR1, so the 1080 Ti's 256 MiB is board configuration.
+- **The 1080 Ti flash** (VBIOS 86.02.39.00.90, PG611 SKU 50) is 512 KiB. Read it through the BAR0 PROM window at 0x300000 (clear `0x88050` bit 0). The IFR (`NVGI`) is at flash offset 0, size 0xa00, data size 0x888; the PCI image starts at 0xa00. The backup is in `work/vbios/` with SHA256SUMS.
+- **The IFR script starts with RMW ops on the strap registers:** `0x82101002` (0x101000) and `0x8210100e` (0x10100c), each with mask `ffffffff` and value 0, so they're no-op placeholders. Setting `0x10100c` there (mask `ff8fffff`, value `0x80600000` for 16 GiB) would apply the strap during reset, before the decode size is latched. That is untested.
+- **IFR header word 3** (`0x65983842`) isn't a CRC32, dword sum or byte sum of the obvious ranges. It may be a hash or signature.
+- **Next:** compare against a Tesla P40 VBIOS IFR (TechPowerUp 231406, 86.02.23.00.01) to see how NVIDIA sets a large BAR1 on GP102.
