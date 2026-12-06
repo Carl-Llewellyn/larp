@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reverse-engineering on the RE host (dfo1): IDA Pro + Hex-Rays (docker `ida-pool`, idalib) and Ghidra
+# Reverse-engineering on the RE host (RE_HOST: dfo1, or dfo2): IDA Pro + Hex-Rays (docker `ida-pool`, idalib) and Ghidra
 # (docker `ghidra-mcp`, analyzeHeadless). One folder per title build, named by the first 12 hex digits
 # of the executable's SHA-256, so two dumps never mix:  dfo1:$RE_DIR/<id>/  (IDA)  and
 # /disk3/agent-stack/binaries/larp-<id>/ -> Ghidra project /projects/larp (program larp-<id>).
@@ -24,7 +24,7 @@ else
 fi
 R="$RE_DIR/$id"                         # on RE_HOST, same path inside ida-pool
 L="$LARP_WORK/re/$id"                   # local copy
-GBIN="/disk3/agent-stack/binaries/larp-$id"
+GBIN="$RE_GBIN_ROOT/larp-$id"
 here="$(cd "$(dirname "$0")/../re" && pwd)"
 
 rsh() { ssh -o BatchMode=yes "$RE_HOST" bash -s 2>&1 <<<"$1" | grep -v -E 'post-quantum|store now|be upgraded|pq.html' || true; }
@@ -50,11 +50,11 @@ ida-analyse)
     echo "IDA analysis started; log $RE_HOST:$R/analyse-$i.log (re.sh status)" ;;
 ghidra-import)
     i="$(img "${2:-}")"
-    # Heap and threads sized for dfo1 (503 GB, 80 cores); GoT's run died of heap at the default.
+    # Heap and threads per RE host (env.sh); GoT's run on dfo1 died of heap at the default.
     # /projects belongs to uid 1004, not the container's default user; the project folder must exist.
     rsh "docker exec -u 1004 ghidra-mcp mkdir -p /projects/larp
-         docker exec -d -u 1004:1004 -e HOME=/tmp -e MAXMEM=200G ghidra-mcp sh -c '/opt/ghidra/support/analyzeHeadless /projects/larp larp \
-        -import /binaries/larp-$id/$i -overwrite -max-cpu 48 > /projects/larp-import-$id-$i.log 2>&1'"
+         docker exec -d -u 1004:1004 -e HOME=/tmp -e MAXMEM=$RE_GHIDRA_MAXMEM ghidra-mcp sh -c '/opt/ghidra/support/analyzeHeadless /projects/larp larp \
+        -import /binaries/larp-$id/$i -overwrite -max-cpu $RE_GHIDRA_CPUS > /projects/larp-import-$id-$i.log 2>&1'"
     echo "Ghidra import started; log in ghidra-mcp:/projects/larp-import-$id-$i.log (re.sh status)" ;;
 status)
     rsh "ls -la $R 2>/dev/null | grep -E '\\.(i64|exe|dll|tsv|log)\$'

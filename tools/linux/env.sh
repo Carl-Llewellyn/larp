@@ -33,9 +33,18 @@ TRACY_CSVEXPORT="${TRACY_CSVEXPORT:-$LARP_TOOLS/tracy/build/csvexport/tracy-csve
 LARP_GPU="${LARP_GPU:-amd}"
 
 # RE host (IDA in docker `ida-pool`, Ghidra in docker `ghidra-mcp`).
+# RE_HOST=dfo2 uses the clone there (same containers, its own paths and sizes).
 RE_HOST="${RE_HOST:-dfo1}"
-RE_DIR="${RE_DIR:-/home/carl/ida-share/larp}"   # path on RE_HOST, mounted into ida-pool at the same path
+case "$RE_HOST" in
+dfo2) _re_share=/home/carl/ida-share;  _re_gbin=/home/ssacc/agent-stack/binaries; _re_mem=150G; _re_cpu=44 ;;
+*)    _re_share=/home/carl/ida-share;  _re_gbin=/disk3/agent-stack/binaries;      _re_mem=200G; _re_cpu=48 ;;
+esac
+RE_DIR="${RE_DIR:-$_re_share/larp}"   # path on RE_HOST, mounted into ida-pool at the same path
+RE_GBIN_ROOT="${RE_GBIN_ROOT:-$_re_gbin}"   # host dir mounted read-only at /binaries in ghidra-mcp
+RE_GHIDRA_MAXMEM="${RE_GHIDRA_MAXMEM:-$_re_mem}"
+RE_GHIDRA_CPUS="${RE_GHIDRA_CPUS:-$_re_cpu}"
 RE_IDA_CONTAINER="${RE_IDA_CONTAINER:-ida-pool}"
+unset _re_share _re_gbin _re_mem _re_cpu
 
 [ -f "$LARP_WORK/local.env" ] && . "$LARP_WORK/local.env"
 
