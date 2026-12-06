@@ -764,3 +764,48 @@ mod corpus {
         }
     }
 }
+
+#[cfg(test)]
+mod timing {
+    /// `LARP_CORPUS=<dir of *.cdxil> cargo test --release -p larp-shader translate_timing -- --ignored
+    /// --nocapture`: every container translated as the runner does first (no variant), the
+    /// total and the slowest ten timed; with `LARP_CORPUS_OUT`, each result (its DXIL, or
+    /// the refusal) written there for comparing builds.
+    #[test]
+    #[ignore]
+    fn translate_timing() {
+        let Some(dir) = std::env::var_os("LARP_CORPUS") else { return };
+        let out = std::env::var_os("LARP_CORPUS_OUT").map(std::path::PathBuf::from);
+        let mut times = Vec::new();
+        let (mut ok, mut failed) = (0u32, 0u32);
+        let start = std::time::Instant::now();
+        for entry in std::fs::read_dir(dir).expect("corpus") {
+            let path = entry.expect("entry").path();
+            if !path.to_string_lossy().ends_with(".cdxil") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read");
+            let t = std::time::Instant::now();
+            let r = super::super::translate(&bytes);
+            let elapsed = t.elapsed();
+            match &r {
+                Ok(_) => ok += 1,
+                Err(_) => failed += 1,
+            }
+            if let Some(o) = &out {
+                let name = path.file_name().unwrap().to_string_lossy().replace(".cdxil", ".out");
+                let body = match r {
+                    Ok(h) => h.dxil,
+                    Err(e) => e.to_string().into_bytes(),
+                };
+                std::fs::write(o.join(name), body).unwrap();
+            }
+            times.push((elapsed, path.file_name().unwrap().to_string_lossy().into_owned()));
+        }
+        times.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("translate timing: {ok} translated, {failed} refused, {:.2?} in all", start.elapsed());
+        for (d, name) in times.iter().take(10) {
+            println!("  {d:>10.2?} {name}");
+        }
+    }
+}

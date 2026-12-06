@@ -489,6 +489,9 @@ struct Lower<'a> {
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
     batch_slots: Option<(u32, u32)>,
     lane_batch: HashMap<(usize, usize), V>,
+    /// Per descriptor load, the resource descriptors that pick from it and the dword each
+    /// starts at, in the descriptors' order (`Self::load_uses`).
+    load_uses: Option<std::rc::Rc<HashMap<Site, Vec<(Site, u8)>>>>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -1856,7 +1859,7 @@ fn lds_meetings(
         }
     }
     let halves = lane.map(|v| half_atoms(p, v));
-    let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
+    let mut memo: crate::structure::Map<(Bool, Atom), bool> = crate::structure::Map::default();
     for r in (0..n).filter(|&r| reads[r] && writes[r]) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
@@ -1867,7 +1870,7 @@ fn lds_meetings(
                     (&[d], LaneExit::Jump(j)) => all[d] && all[j] && succ(d).contains(&j),
                     _ => false,
                 };
-                let only = |atoms: &[Atom], memo: &mut HashMap<(Bool, Atom), bool>| {
+                let only = |atoms: &[Atom], memo: &mut crate::structure::Map<(Bool, Atom), bool>| {
                     atoms.iter().any(|&a| holds_only_with(st, st.reach[b], a, memo))
                 };
                 skipped && (only(lower, &mut memo) || only(upper, &mut memo))
@@ -2090,7 +2093,7 @@ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
 }
 
 /// Whether `b` holds only in lanes where `a` does.
-fn holds_only_with(st: &Structured, b: Bool, a: Atom, memo: &mut HashMap<(Bool, Atom), bool>) -> bool {
+fn holds_only_with(st: &Structured, b: Bool, a: Atom, memo: &mut crate::structure::Map<(Bool, Atom), bool>) -> bool {
     if b == Bool::FALSE {
         return true;
     }
@@ -3003,6 +3006,7 @@ impl<'a> Lower<'a> {
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
+            load_uses: None,
             own_bits,
             exchange,
             clane: None,
@@ -8749,6 +8753,30 @@ impl<'a> Lower<'a> {
     // level 0, so sizes the code shifts by it come out right) and the other
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
+    /// The resource descriptors that pick from each descriptor load, and the dword each
+    /// starts at (a descriptor's first leaf from that load), in the descriptors' order:
+    /// made once a program, for [`Self::descriptor_data`] asks it of every load.
+    fn load_uses(&mut self) -> std::rc::Rc<HashMap<Site, Vec<(Site, u8)>>> {
+        let x = self.x;
+        self.load_uses
+            .get_or_insert_with(|| {
+                let mut index: HashMap<Site, Vec<(Site, u8)>> = HashMap::new();
+                for d in x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                    let mut seen: Vec<Site> = Vec::new();
+                    for l in d.source.leaves() {
+                        if let Source::Loaded { load, first } = *l
+                            && !seen.contains(&load)
+                        {
+                            seen.push(load);
+                            index.entry(load).or_default().push((d.site, first));
+                        }
+                    }
+                }
+                std::rc::Rc::new(index)
+            })
+            .clone()
+    }
+
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         const OTHER: Why = "a descriptor's address or format read as data";
         let Fields::Smem {
@@ -8769,18 +8797,8 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let index = self.load_uses();
+        let uses = |of: Site| index.get(&of).into_iter().flatten().copied();
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };

@@ -13,7 +13,7 @@
 //! loaded from is named for the host ([`super::super::HostShader::half_views`]),
 //! which shows a 16-bit float or signed view there as its unsigned twin.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{Fields, Inst, Lower, Operand, Readers, Reg, Role, RootType, Source};
 use crate::ir::{Program, Value};
