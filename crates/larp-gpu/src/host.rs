@@ -2145,6 +2145,21 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // No barycentrics (the GTX 1080 Ti): pixel programs read ours, which an emulated mesh
+        // draw's vertex program writes (`larp_shader::emit::set_emulate_barycentrics`).
+        // `LARP_EMULATE_BARYCENTRICS=1` or `0` decides instead.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let has = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        let emulate = match std::env::var("LARP_EMULATE_BARYCENTRICS").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !has,
+        };
+        tracing::info!(barycentrics = has, emulated = emulate, "host device: barycentrics");
+        larp_shader::emit::set_emulate_barycentrics(emulate);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
