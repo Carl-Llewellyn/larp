@@ -71,8 +71,9 @@ Measured **worse**, do not retry: wider/narrower ask gaps (`ASK_GAP_KB` 512 KiB 
   wave64 `ds_bpermute_b32` scoped to 32-lane halves (upstream `0665a0e8`/#573), paired wave64 for 29 hash-listed
   shadow/water/sky programs (~0.1 ms on a 4090), fused legacy MAD, single-latch canonicalisation for dxil-spirv,
   five wave32 lowering fixes (avatarmanz PRs). Pass 2 checks each against `crates/larp-shader`.
-  - Checked: larp already scopes wave64 `ds_bpermute_b32` to 32-lane halves on 32-lane hosts
-    (`crates/larp-shader/src/emit/lower.rs` ~l.6525). The others are still to check.
+  - Checked (pass 2): larp already has these: `ds_bpermute_b32` per 32-lane half (`emit/lower.rs` ~l.6525),
+    paired host waves for hash-listed programs (`emit/by_hash.rs`), one latch per loop for dxil-spirv
+    (`emit/bitcode.rs` `unify_latches`), legacy MAD/MAC forms. Nothing to port here.
 
 ## Native Linux: kcdev1's design (template for our port)
 
@@ -93,9 +94,28 @@ presentation through vkd3d-proton's `IDXGIVkSwapChainFactory` + SDL3. Write watc
   buffers on Pascal since driver 535. Headless here, so its kernel driver can be swapped (nvdriver: core + CUDA
   verified on 1080 Ti, graphics not started).
 
-## Still to read in pass 1
+## Remaining pass-1 repos
 
-- `BoyfriendOfMandy__victory-linux-nvidia/notes/*.md`: per-fork studies (RDNA4-linux, ReVIctory, Vice-Tay,
-  megafork, RTX3090, NVIDIA-RT), `CPU-WINE-REVIEW.md` P1-P12, `WINE-MAP-PORT-PLAN.md`, `docs/findings.md`.
-- SandBar (ReBAR model; not usable on Pascal, read for the memory model), Scarlight, Project-VI, XSEmu.
-- xmem `docs/SETTINGS.md`, `DIAGNOSTICS.md`.
+- **SandBar**: title memory in VRAM via resizable BAR + D3D12 GPU upload heaps. Needs Win11 24H2 and the whole
+  VRAM visible through ReBAR. Neither makwa card has it (both BARs 256 MB on the X99 board). Not applicable.
+- **Scarlight** (pablogonz12): Linux/Proton/RADV fork, tested only on RX 9070 XT, Mesa 26.3.1 (our Mesa).
+  `docs/hardware.md`: on RDNA1 (gfx1010) 669 of 751 programs compile; the 82 mesh programs need
+  `VK_EXT_mesh_shader`, which RADV doesn't expose on RDNA1 (larp falls back, as on Pascal).
+  `docs/wave64-on-wave32.md` is a careful study of the same 32-lane questions. Its world speed is 1.6-3.7 fps.
+- **Project-VI**: Windows/NVIDIA rewrite; world at 1-5 fps. Nothing to take yet.
+- **XSEmu**: a launcher for other runners; its cores were removed on 2026-12-02. Nothing to take.
+
+## Pass 2: candidates checked against larp's code
+
+| Item | larp today | Verdict |
+|---|---|---|
+| `WINE_MAP` (physical pages via libc `mmap` of the section fd + Wine `MEM_COMMIT`; no wineserver view) | absent. larp's xmem is restructured (`map_joined`/`join`/`lift`/`unmap`, 1,455 lines) vs NV's | **Port**, guided by `victory-linux-nvidia/notes/WINE-MAP-PORT-PLAN.md` (hook table, the four GPU-side checks `is_view`/`readable_view`/`placeholder`/`private_whole` that must learn the "view space", Belobug#478 failure mode: pages taken as foreign → copied whole, 8-10 GB/frame). Off by default, with a start-up probe. Needs the title to verify |
+| memcpy byte loop | larp and the title use Microsoft's `vcruntime140` (shipped), not Wine's ntdll memcpy | Likely n/a; confirm ntdll `memcpy` is absent from the first perf profile |
+| Placeholder `VirtualQuery` storm | `watch.rs` `is_view` walks `VirtualQuery`; already timed (`vmcalls::Vm::Query`) | Measure in the diag run first |
+| 32-lane shader fixes | present (above) | Done |
+| Host ray tracing | `LARP_HOST_RT=0` added (`crates/larp-gpu/src/rt.rs`); `run.sh` sets it by default | Done: RT off on both cards |
+
+## GPU decision (2026-12-05)
+
+Develop on the **RX 5700 XT** (native wave64, open RADV, patchable for xmem-style shared addresses, drives the
+display) unless the first same-scene A/B shows the 1080 Ti clearly faster or 8 GB too tight. RT off on both.
