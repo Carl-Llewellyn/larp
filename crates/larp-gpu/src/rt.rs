@@ -239,6 +239,12 @@ fn make_ready() -> Option<Ready> {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
     }
+    // `LARP_HOST_RT=0`: host ray tracing off on any device, as on one below tier 1.1 (for
+    // cards whose ray tracing is emulated or too slow to be worth it).
+    if std::env::var_os("LARP_HOST_RT").is_some_and(|v| v == "0") {
+        tracing::info!("host ray tracing: off (LARP_HOST_RT=0)");
+        return None;
+    }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;

@@ -7,7 +7,7 @@
 #     --intro            keep the intro video (otherwise -skipToIIS)
 #     --frame-rate N     30 | 40 | 60 (default 60)
 #     --stream-budget MB lower the title's streaming budget
-#     --gpu nvidia|amd   which card vkd3d-proton uses (default $LARP_GPU); amd turns on RADV's emulated RT
+#     --gpu nvidia|amd   which card vkd3d-proton uses (default $LARP_GPU); RT is off (LARP_HOST_RT=0) unless asked
 #     --no-execute       map and bind only (larp run without --execute)
 #     --tracy            Tracy build (implies --profile tracy) and wait up to 30 s for the profiler
 #     --perf             sample with `perf record` (needs perf_event_paranoid <= 1); see profile.sh
@@ -58,12 +58,14 @@ export LARP_FSR_PATH="$(winpath "$bin/fsr")"
 # Wine / vkd3d-proton / DXVK.
 export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b;${WINEDLLOVERRIDES:-}"
 export WINEDEBUG="${WINEDEBUG:--all}"
+# Ray tracing off by default on both cards (neither has usable RT); LARP_HOST_RT=1 to allow it.
+export LARP_HOST_RT="${LARP_HOST_RT:-0}"
 export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}" DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
 case "$LARP_GPU" in
     nvidia) export VKD3D_FILTER_DEVICE_NAME="GTX 1080" DXVK_FILTER_DEVICE_NAME="GTX 1080"
             export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 ;;
     amd)    export VKD3D_FILTER_DEVICE_NAME="RX 5700" DXVK_FILTER_DEVICE_NAME="RX 5700"
-            export radv_emulate_rt="${radv_emulate_rt:-true}" ;;   # Mesa 26: ray query + RT pipelines in software on RDNA1
+            ;;   # RDNA1 has no RT hardware; radv_emulate_rt=true would emulate it (slow)
     *) echo "--gpu nvidia|amd" >&2; exit 1 ;;
 esac
 
