@@ -1028,8 +1028,10 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    crate::beacon::building(true);
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    crate::beacon::building(false);
     result
 }
 
@@ -1060,6 +1062,7 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    crate::beacon::ingame_tick();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1077,6 +1080,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    crate::beacon::frame_posted();
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();

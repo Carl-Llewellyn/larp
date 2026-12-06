@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod beacon;
 mod census;
 mod copyback;
 mod heap_events;

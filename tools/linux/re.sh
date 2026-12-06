@@ -8,7 +8,7 @@
 #   re.sh ida-analyse [image]    full IDA auto-analysis -> <image>.i64 + <image>.functions.tsv (hours for a big exe; detached)
 #   re.sh ghidra-import [image]  Ghidra headless import + analysis (detached)
 #   re.sh status                 progress of both
-#   re.sh start [N] | stop       Hex-Rays decompile daemon pool (N workers, default 8)
+#   re.sh start [N] | stop       Hex-Rays decompile daemon pool (N workers, default 8); RE_WORKER_BASE/RE_WORKERS_TOTAL split one sweep over hosts
 #   re.sh decomp RVA|0xEA...     decompile (cached); prints the local copy's path
 #   re.sh pull                   *.functions.tsv/*.segments.tsv (+ decomp cache) -> work/re/<id>/
 # Addresses: a value below the image base is taken as an RVA.
@@ -63,14 +63,15 @@ status)
          echo \"decomp cached: \$(ls $R/decomp 2>/dev/null | wc -l)  queued: \$(ls $R/queue/*.req 2>/dev/null | wc -l)\"
          docker exec $RE_IDA_CONTAINER pgrep -fc '[i]da_daemon.py.*$R' 2>/dev/null | sed 's/^/daemon workers: /'" ;;
 start)
-    n="${2:-8}" i="$(img "${3:-}")"
+    # Across hosts: RE_WORKER_BASE=k RE_WORKERS_TOTAL=T runs workers k..k+N-1 of T, so two hosts split one sweep.
+    n="${2:-8}" i="$(img "${3:-}")" wb="${RE_WORKER_BASE:-0}" wt="${RE_WORKERS_TOTAL:-${2:-8}}"
     rsync -a "$here"/ida_*.py "$RE_HOST:$R/"
     rsh "for w in $R/queue/*.work*; do [ -e \"\$w\" ] && mv \"\$w\" \"\${w%.work*}.req\"; done
-         for ((k = 0; k < $n; k++)); do
+         for ((k = $wb; k < $wb + $n; k++)); do
            docker exec $RE_IDA_CONTAINER sh -c \"mkdir -p $R/w\$k && { [ $R/w\$k/$i.i64 -nt $R/$i.i64 ] || cp $R/$i.i64 $R/w\$k/; }\"
            docker exec -d -e IDA_ROOT=$R -e IDA_IMAGE=$i -e SWEEP_MAX=\${SWEEP_MAX:-40000} $RE_IDA_CONTAINER \
-             sh -c \"python3 $R/ida_daemon.py --names --worker \$k --workers $n >> $R/daemon.log 2>&1\"
-         done; echo $n workers started" ;;
+             sh -c \"python3 $R/ida_daemon.py --names --worker \$k --workers $wt >> $R/daemon.log 2>&1\"
+         done; echo \"$n workers started, $wb..$((wb + n - 1)) of $wt\"" ;;
 stop)
     rsh "docker exec $RE_IDA_CONTAINER pkill -f '[i]da_daemon.py.*' -e IDA_ROOT=$R 2>/dev/null; \
          docker exec $RE_IDA_CONTAINER sh -c 'for p in \$(pgrep -f [i]da_daemon.py); do grep -qz IDA_ROOT=$R /proc/\$p/environ && kill \$p; done; true'" ;;

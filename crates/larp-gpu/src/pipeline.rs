@@ -601,7 +601,7 @@ pub(crate) fn making() -> u64 {
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
-pub(crate) fn host_counts() -> [u64; 4] {
+pub fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
