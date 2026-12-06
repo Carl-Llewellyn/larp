@@ -178,9 +178,50 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// `LARP_INPUT_CONTROL`: a file another process appends steps to
+    /// (without a time: each happens when read); how far it was read, and
+    /// when it was last looked at.
+    control: Option<(std::path::PathBuf, u64, Instant)>,
 }
 
 impl Scripted {
+    /// Steps appended to the control file since the last look (every
+    /// 100 ms), due now. A bad line is logged and skipped.
+    fn read_control(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some((path, offset, looked)) = &mut self.control else { return };
+        if looked.elapsed() < Duration::from_millis(100) {
+            return;
+        }
+        *looked = Instant::now();
+        let Ok(mut f) = std::fs::File::open(&*path) else { return };
+        if f.seek(SeekFrom::Start(*offset)).is_err() {
+            return;
+        }
+        let mut text = String::new();
+        if f.read_to_string(&mut text).is_err() {
+            return;
+        }
+        // Whole lines only: a line still being written waits for the next look.
+        let Some(end) = text.rfind('\n') else { return };
+        *offset += end as u64 + 1;
+        let now = self.started.elapsed();
+        for line in text[..end].lines() {
+            let line = line.split('#').next().unwrap_or_default();
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.is_empty() {
+                continue;
+            }
+            match what(&words) {
+                Ok(what) => {
+                    tracing::info!("input control: {what}");
+                    self.pending.push(Step { when: When::Seconds(now), what });
+                }
+                Err(e) => tracing::warn!("input control: `{line}` skipped: {e}"),
+            }
+        }
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
@@ -193,6 +234,7 @@ impl Scripted {
             }
             !due
         });
+        self.read_control();
         if self.pending.is_empty() {
             return;
         }
@@ -301,41 +343,51 @@ fn process_start() -> Instant {
 }
 
 /// The host's input, with the script `LARP_INPUT_SCRIPT` names played on
-/// slot 0; the host's alone when it is unset, unreadable or has a bad line.
+/// slot 0, and steps appended to the file `LARP_INPUT_CONTROL` names
+/// played as they come; the host's alone when neither is set (or the script
+/// is unreadable or has a bad line).
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
-    let Some(path) = std::env::var_os("LARP_INPUT_SCRIPT").filter(|p| !p.is_empty()) else {
+    let control = std::env::var_os("LARP_INPUT_CONTROL").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    let script = std::env::var_os("LARP_INPUT_SCRIPT").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    if control.is_none() && script.is_none() {
         return host;
-    };
-    let path = std::path::PathBuf::from(path);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "input script: not read, none is played");
-            return host;
-        }
-    };
-    match parse(&text) {
-        Ok(steps) => {
-            let started = process_start();
-            tracing::info!(
-                path = %path.display(),
-                steps = steps.len(),
-                process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-                "input script: played on pad slot 0, which is connected from now on"
-            );
-            Box::new(Scripted {
-                host,
-                started,
-                pending: steps,
-                buttons: 0,
-                releases: Vec::new(),
-                sticks: [None; 2],
-                triggers: [None; 2],
-            })
-        }
-        Err((line, e)) => {
-            tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
-            host
+    }
+    let mut steps = Vec::new();
+    if let Some(path) = &script {
+        let parsed = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|text| {
+            parse(&text).map_err(|(line, e)| format!("line {line}: {e}"))
+        });
+        match parsed {
+            Ok(s) => steps = s,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), "input script: refused, none is played: {e}");
+                if control.is_none() {
+                    return host;
+                }
+            }
         }
     }
+    let started = process_start();
+    // Steps already in the control file belong to an earlier run: start at its end.
+    let control = control.map(|path| {
+        let end = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        (path, end, Instant::now())
+    });
+    tracing::info!(
+        script = ?script,
+        steps = steps.len(),
+        control = ?control.as_ref().map(|c| &c.0),
+        process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+        "input script: played on pad slot 0, which is connected from now on"
+    );
+    Box::new(Scripted {
+        host,
+        started,
+        pending: steps,
+        buttons: 0,
+        releases: Vec::new(),
+        sticks: [None; 2],
+        triggers: [None; 2],
+        control,
+    })
 }

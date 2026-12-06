@@ -8,6 +8,8 @@
     bench.py runs [-n N]                                                    recent runs with the phases each reached
     bench.py show RUN                                                       one run: setup, phases, samples, errors, artifacts
     bench.py setups                                                         every setup and how often it ran, by outcome
+    bench.py input 'press A' ...                                            pad steps into the current run (LARP_INPUT_CONTROL)
+    bench.py stop                                                           end the current run (recorded as stopped by request)
 
 Everything lives in work/bench/: bench.db (SQLite), status.json (the live state, rewritten each second),
 beacon-<run>.json (larp's own state file, LARP_BEACON), daemon.log.
@@ -40,6 +42,7 @@ CREATE TABLE IF NOT EXISTS samples(run_id INTEGER, t REAL, phase TEXT, data TEXT
 CREATE TABLE IF NOT EXISTS errors(run_id INTEGER, key TEXT, level TEXT, first_t REAL, last_t REAL, count INTEGER,
   text TEXT, PRIMARY KEY(run_id, key));
 CREATE TABLE IF NOT EXISTS artifacts(run_id INTEGER, kind TEXT, path TEXT, t REAL);
+CREATE TABLE IF NOT EXISTS notes(run_id INTEGER, t REAL, text TEXT);
 """
 PHASE_ORDER = ["launched", "mapped", "starting", "front", "pipelines_done", "building", "in_game", "in_area"]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -62,14 +65,45 @@ def bin_dir(profile):
     return WORK / f"bin-{profile}"
 
 
-def setup_for(c, p):
+def sha_file(path, n=16):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:n]
+    except OSError:
+        return "missing"
+
+
+def fingerprint(p):
+    """Everything that can change a run's result besides the title: larp's exe, the Vulkan driver run.sh selects
+    (the library itself, by hash), vkd3d-proton and DXVK, Wine, and the switches."""
+    env = dict(os.environ); env.update(p.get("env", {}))
+    shell = (f'. {SRC}/tools/linux/env.sh; LARP_GPU={p["gpu"]}; '
+             'icd="$LARP_TOOLS/mesa-larp/share/vulkan/icd.d/radeon_icd.x86_64.json"; '
+             'if [ "$LARP_GPU" = amd ] && [ "${LARP_SYSTEM_MESA:-0}" != 1 ] && [ -f "$icd" ]; then echo "$icd"; '
+             'elif [ "$LARP_GPU" = amd ]; then echo /usr/share/vulkan/icd.d/radeon_icd.x86_64.json; '
+             'else echo /usr/share/vulkan/icd.d/nvidia_icd.json; fi; echo "$VKD3D_DIR"; echo "$DXVK_DIR"')
+    icd, vkd3d, dxvk = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True).stdout.split("\n")[:3]
+    try:
+        lib = json.loads(Path(icd).read_text())["ICD"]["library_path"]
+        if not lib.startswith("/"):
+            lib = next((str(d / lib) for d in (Path("/usr/lib"), Path("/usr/lib64")) if (d / lib).exists()), lib)
+    except (OSError, ValueError, KeyError):
+        lib = "?"
+    wine = subprocess.run(["wine", "--version"], capture_output=True, text=True).stdout.strip()
     exe = bin_dir(p["profile"]) / "larp.exe"
+    return {
+        "larp_exe": sha_file(exe, 64), "vk_icd": icd, "vk_driver": f"{lib}@{sha_file(lib)}",
+        "vkd3d": sha_file(Path(vkd3d) / "d3d12core.dll"), "dxvk": sha_file(Path(dxvk) / "dxgi.dll"), "wine": wine,
+        "switches": p.get("env", {}), "args": p.get("args", []),
+    }
+
+
+def setup_for(c, p):
+    fp = fingerprint(p)
     build = (bin_dir(p["profile"]) / "BUILD.txt").read_text().strip() if (bin_dir(p["profile"]) / "BUILD.txt").exists() else "?"
-    sha = hashlib.sha256(exe.read_bytes()).hexdigest()
-    switches = json.dumps(p.get("env", {}), sort_keys=True)
-    key = hashlib.sha256(json.dumps(["larp", sha, p["profile"], p["gpu"], switches]).encode()).hexdigest()[:16]
+    switches = json.dumps(fp, sort_keys=True)
+    key = hashlib.sha256(json.dumps(["larp", p["profile"], p["gpu"], switches]).encode()).hexdigest()[:16]
     c.execute("INSERT OR IGNORE INTO setups(key,runner,build,exe_sha256,profile,gpu,switches,created) VALUES(?,?,?,?,?,?,?,?)",
-              (key, "larp", build, sha, p["profile"], p["gpu"], switches, time.time()))
+              (key, "larp", build, fp["larp_exe"], p["profile"], p["gpu"], switches, time.time()))
     return c.execute("SELECT id FROM setups WHERE key=?", (key,)).fetchone()[0]
 
 
@@ -88,6 +122,8 @@ class Watch:
         self.setup, self.seq = setup, seq
         c.execute("UPDATE jobs SET run_id=? WHERE id=?", (self.run, job["id"]))
         self.beacon = BENCH / f"beacon-{self.run}.json"
+        self.control = BENCH / f"input-{self.run}.txt"
+        self.control.touch()
         self.t0 = time.time()
         self.phase = None
         self.max_phase = "launched"
@@ -97,6 +133,8 @@ class Watch:
         self.last_beacon_change = time.time()
         self.pipelines_zero_since = None
         self.state = {}
+        self.goal_since = None
+        self.last_press = 0.0
 
     def mark(self, phase, detail=""):
         t = time.time() - self.t0
@@ -116,6 +154,7 @@ class Watch:
         env = dict(os.environ)
         env.update(self.p.get("env", {}))
         env["LARP_BEACON"] = winpath(self.beacon)
+        env["LARP_INPUT_CONTROL"] = winpath(self.control)
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
@@ -179,6 +218,8 @@ class Watch:
         elapsed = time.time() - self.t0
         if self.proc.poll() is not None:
             return "exited"
+        if (BENCH / f"stop-{self.run}").exists():
+            return "stopped by request"
         if elapsed > self.p.get("timeout", 1800):
             return "timeout"
         if self.last_beacon_t is not None and time.time() - self.last_beacon_change > 120:
@@ -187,13 +228,31 @@ class Watch:
             return "no beacon after 300 s"
         goal = self.p.get("until")
         if goal and goal in PHASE_ORDER and PHASE_ORDER.index(self.max_phase) >= PHASE_ORDER.index(goal):
-            return f"reached {goal}"
+            if self.goal_since is None:
+                self.goal_since = time.time()
+                self.mark("goal", f"reached {goal}; holding {self.p.get('hold', 0)} s")
+            if time.time() - self.goal_since >= self.p.get("hold", 0):
+                return f"reached {goal}"
         return None
+
+    def drive(self):
+        """Input the run's kind asks for, decided from the beacon's state only."""
+        if self.p.get("drive") != "enter_game" or not self.state:
+            return
+        b = self.state
+        busy = b["pipelines"]["making"] + b["pipelines"]["queued"]
+        idle_for = time.time() - self.pipelines_zero_since if self.pipelines_zero_since else 0
+        if b["phase"] == "front" and b["sessions"] == 0 and busy == 0 and idle_for >= 10 and time.time() - self.last_press >= 4:
+            with open(self.control, "a") as f:
+                f.write("press A\n")
+            self.last_press = time.time()
+            self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, time.time() - self.t0, "input", "press A (enter_game)"))
 
     def write_status(self):
         st = {"t": time.time(), "daemon_pid": os.getpid(), "job": self.job["id"], "run": self.run, "setup": self.setup,
               "seq_in_setup": self.seq, "kind": self.kind, "elapsed_s": round(time.time() - self.t0, 1),
-              "phase": self.phase, "max_phase": self.max_phase, "beacon": self.state, "log": str(self.log)}
+              "phase": self.phase, "max_phase": self.max_phase, "beacon": self.state, "log": str(self.log),
+              "control": str(self.control)}
         tmp = STATUS.with_suffix(".tmp")
         tmp.write_text(json.dumps(st, indent=1))
         tmp.replace(STATUS)
@@ -220,6 +279,7 @@ class Watch:
             time.sleep(1)
             self.read_log()
             self.read_beacon()
+            self.drive()
             self.write_status()
             reason = self.done_reason()
         stopped_by_us = reason != "exited"
@@ -227,7 +287,8 @@ class Watch:
         self.stop()
         self.read_log()
         code = self.proc.returncode
-        status = "ok" if (reason.startswith("reached")) else ("crashed" if not stopped_by_us else "failed")
+        status = ("ok" if reason.startswith("reached") else "stopped" if reason == "stopped by request"
+                  else "crashed" if not stopped_by_us else "failed")
         self.c.execute("UPDATE runs SET ended=?,status=?,end_reason=?,exit_code=? WHERE id=?",
                        (time.time(), status, reason, code, self.run))
         self.mark("ended", f"{status}: {reason}, exit {code}")
@@ -244,14 +305,16 @@ def log(msg):
 KINDS = {
     "warm": {"until": "pipelines_done", "timeout": 2400},
     "smoke": {"until": "front", "timeout": 600},
-    "explore": {"until": "in_area", "timeout": 3600},  # stays up for driving it by hand/keys; ends at timeout
+    "explore": {"until": "in_area", "timeout": 3600},
+    "enter": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600},
+    "drops": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600, "profile": "diag"},  # stays up for driving it by hand/keys; ends at timeout
 }
 
 
 def cmd_enqueue(a):
     c = db()
     p = dict(KINDS[a.kind])
-    p.update({"gpu": a.gpu, "profile": a.profile, "env": dict(e.split("=", 1) for e in a.env), "args": a.args})
+    p.update({"gpu": a.gpu, "profile": a.profile or p.get("profile", "release"), "env": dict(e.split("=", 1) for e in a.env), "args": a.args})
     if a.timeout:
         p["timeout"] = a.timeout
     for _ in range(a.count):
@@ -305,6 +368,31 @@ def cmd_status(a):
     print(f"queue: {len(q)}" + "".join(f"\n  job {r['id']} {r['kind']} since {fmt_t(r['created'])}" for r in q))
 
 
+def current_run():
+    st = json.loads(STATUS.read_text()) if STATUS.exists() else {}
+    if not st.get("run"):
+        sys.exit("no run in progress")
+    return st
+
+
+def cmd_input(a):
+    """Appends steps to the current run's input control file (LARP_INPUT_CONTROL), one per argument."""
+    st = current_run()
+    with open(st["control"], "a") as f:
+        for step in a.steps:
+            f.write(step + "\n")
+    c = db()
+    for step in a.steps:
+        c.execute("INSERT INTO phases VALUES(?,?,?,?)", (st["run"], st["elapsed_s"], "input", step))
+    print(f"run {st['run']}: {a.steps}")
+
+
+def cmd_stop(a):
+    st = current_run()
+    (BENCH / f"stop-{st['run']}").touch()
+    print(f"run {st['run']}: stop requested")
+
+
 def cmd_runs(a):
     c = db()
     for r in c.execute("""SELECT r.*, s.profile, s.gpu, s.build FROM runs r JOIN setups s ON s.id=r.setup_id
@@ -326,6 +414,8 @@ def cmd_show(a):
     print("errors (distinct, by count):")
     for e in c.execute("SELECT * FROM errors WHERE run_id=? ORDER BY count DESC LIMIT 30", (a.run,)):
         print(f"  {e['count']:6}x {e['level']:5} first {e['first_t']:.0f}s  {e['text'][:200]}")
+    for n in c.execute("SELECT * FROM notes WHERE run_id=?", (a.run,)):
+        print(f"note: {n['text']}")
     for x in c.execute("SELECT * FROM artifacts WHERE run_id=?", (a.run,)):
         print(f"artifact {x['kind']}: {x['path']}")
 
@@ -343,14 +433,16 @@ def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
     e = sp.add_parser("enqueue"); e.add_argument("kind", choices=KINDS); e.add_argument("--gpu", default="amd")
-    e.add_argument("--profile", default="release"); e.add_argument("--timeout", type=int); e.add_argument("--count", type=int, default=1)
+    e.add_argument("--profile"); e.add_argument("--timeout", type=int); e.add_argument("--count", type=int, default=1)
     e.add_argument("--env", action="append", default=[], help="NAME=VALUE for the run"); e.add_argument("args", nargs="*")
     sp.add_parser("daemon"); sp.add_parser("status")
     r = sp.add_parser("runs"); r.add_argument("-n", type=int, default=20)
     s = sp.add_parser("show"); s.add_argument("run", type=int)
     sp.add_parser("setups")
+    i = sp.add_parser("input"); i.add_argument("steps", nargs="+", help="e.g. 'press A' 'stick l 0 1'")
+    sp.add_parser("stop")
     a = ap.parse_args()
-    {"enqueue": cmd_enqueue, "daemon": cmd_daemon, "status": cmd_status, "runs": cmd_runs, "show": cmd_show, "setups": cmd_setups}[a.cmd](a)
+    {"enqueue": cmd_enqueue, "daemon": cmd_daemon, "status": cmd_status, "runs": cmd_runs, "show": cmd_show, "setups": cmd_setups, "input": cmd_input, "stop": cmd_stop}[a.cmd](a)
 
 
 if __name__ == "__main__":

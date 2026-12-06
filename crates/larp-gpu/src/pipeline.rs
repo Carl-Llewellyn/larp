@@ -669,8 +669,30 @@ pub(crate) fn note_drop(this: This) {
             })
     };
     if let Some(why) = why {
+        if !this.is_null() {
+            drop_stack_once(this, &why);
+        }
         note_why_of(this, why);
     }
+}
+
+/// The first drop of each pipeline: the raw return addresses on the
+/// dropping thread's stack, for finding the title's code that asked for it
+/// (`tools/bench` maps them to title offsets with the log's `mapped at`).
+#[cfg(feature = "diagnostics")]
+fn drop_stack_once(this: This, why: &str) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(this as usize) {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut(); 32];
+    // SAFETY: room for 32 frames.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let p = pipeline(this);
+    let shaders: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+    let addrs: Vec<String> = frames[..n].iter().map(|f| format!("{:#x}", *f as usize)).collect();
+    tracing::warn!(target: "larp_gpu::drop_stack", "drop stack: {why}; shaders {shaders:?}; thread {:?}; frames {}", std::thread::current().id(), addrs.join(" "));
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).

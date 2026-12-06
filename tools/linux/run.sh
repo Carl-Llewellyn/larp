@@ -65,6 +65,10 @@ case "$LARP_GPU" in
     nvidia) export VKD3D_FILTER_DEVICE_NAME="GTX 1080" DXVK_FILTER_DEVICE_NAME="GTX 1080"
             export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 ;;
     amd)    export VKD3D_FILTER_DEVICE_NAME="RX 5700" DXVK_FILTER_DEVICE_NAME="RX 5700"
+            # Our RADV (tools-src/mesa-larp, patch beside its source): fragment barycentrics on RDNA1 in the
+            # hardware's own vertex order, which the translator assumes. LARP_SYSTEM_MESA=1 for the system's.
+            icd="$LARP_TOOLS/mesa-larp/share/vulkan/icd.d/radeon_icd.x86_64.json"
+            [ "${LARP_SYSTEM_MESA:-0}" != 1 ] && [ -f "$icd" ] && export VK_DRIVER_FILES="$icd"
             ;;   # RDNA1 has no RT hardware; radv_emulate_rt=true would emulate it (slow)
     *) echo "--gpu nvidia|amd" >&2; exit 1 ;;
 esac
@@ -100,7 +104,7 @@ ln -sfn "$(basename "$log")" "$LARP_WORK/logs/play.log"
 {
     echo "# $(date -Is) profile=$profile gpu=$LARP_GPU build=$(cat "$bin/BUILD.txt" 2>/dev/null || echo ?)"
     echo "# larp.exe ${args[*]}"
-    env | grep -E "^(LARP_|VKD3D_|DXVK_|RADV_|MESA_|__GL_|WINE)" | sort | sed 's/^/# /'
+    env | grep -E "^(LARP_|VKD3D_|DXVK_|RADV_|MESA_|__GL_|VK_|WINE)" | sort | sed 's/^/# /'
 } > "$log"
 echo "log: $log"
 
