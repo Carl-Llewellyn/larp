@@ -21,7 +21,12 @@ export DXC="${DXC:-$LARP_TOOLS/dxc-linux/bin/dxc}"
 WINE="${WINE:-wine}"
 export WINEPREFIX="${WINEPREFIX:-$LARP_WORK/prefix}"
 export WINEARCH=win64
-VKD3D_DIR="${VKD3D_DIR:-$(ls -d "$LARP_TOOLS"/vkd3d-proton/*/x64 2>/dev/null | tail -1 || true)}"
+# Stock vkd3d-proton, but on the 1080 Ti our build of it (vkd3d-proton-*-larp, branch larp-small-bar in
+# tools-src/vkd3d-proton-src: VKD3D_CONFIG=small_bar_gpu_upload puts GPU upload heaps in the 256 MB BAR heap).
+if [ "${LARP_GPU:-amd}" = nvidia ] && [ "${LARP_STOCK_VKD3D:-0}" != 1 ]; then
+    VKD3D_DIR="${VKD3D_DIR:-$(ls -d "$LARP_TOOLS"/vkd3d-proton/*-larp/x64 2>/dev/null | tail -1 || true)}"
+fi
+VKD3D_DIR="${VKD3D_DIR:-$(ls -d "$LARP_TOOLS"/vkd3d-proton/*/x64 2>/dev/null | grep -v -- -larp/ | tail -1 || true)}"
 DXVK_DIR="${DXVK_DIR:-$(ls -d "$LARP_TOOLS"/dxvk-*/x64 2>/dev/null | tail -1 || true)}"
 
 # Tracy 0.14.1 (the protocol larp-tracy's client crate speaks).

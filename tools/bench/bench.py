@@ -95,7 +95,7 @@ def fingerprint(p):
     """Everything that can change a run's result besides the title: larp's exe, the Vulkan driver run.sh selects
     (the library itself, by hash), vkd3d-proton and DXVK, Wine, and the switches."""
     env = dict(os.environ); env.update(p.get("env", {}))
-    shell = (f'. {SRC}/tools/linux/env.sh; LARP_GPU={p["gpu"]}; '
+    shell = (f'LARP_GPU={p["gpu"]}; . {SRC}/tools/linux/env.sh; '
              'icd="$LARP_TOOLS/mesa-larp/share/vulkan/icd.d/radeon_icd.x86_64.json"; '
              'if [ "$LARP_GPU" = amd ] && [ "${LARP_SYSTEM_MESA:-0}" != 1 ] && [ -f "$icd" ]; then echo "$icd"; '
              'elif [ "$LARP_GPU" = amd ]; then echo /usr/share/vulkan/icd.d/radeon_icd.x86_64.json; '

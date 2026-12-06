@@ -43,7 +43,7 @@ done
 
 if [ "$profile" = ship ]; then bin="$LARP_RELEASE/bin"; else bin="$LARP_WORK/bin-$profile"; fi
 [ -f "$bin/larp.exe" ] || { echo "no $bin/larp.exe: run tools/linux/build.sh $profile" >&2; exit 1; }
-"$(dirname "$0")/prefix.sh" >/dev/null
+LARP_GPU="$LARP_GPU" "$(dirname "$0")/prefix.sh" >/dev/null
 
 winpath() { echo "Z:${1//\//\\}"; }
 mkdir -p "$LARP_WORK"/{cache,data,logs,profiles}
@@ -72,7 +72,12 @@ case "$LARP_GPU" in
             export VKD3D_FILTER_DEVICE_NAME="GTX 1080" DXVK_FILTER_DEVICE_NAME="GTX 1080"
             # PRIME render offload: rendered on the 1080 Ti, shown by the AMD card that drives the desktop.
             export __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only
-            export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 ;;
+            export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+            # No resizable BAR: GPU upload heaps (larp's list scratch) in the 256 MB BAR heap (our vkd3d-proton
+            # build, env.sh); LARP_SMALL_BAR_UPLOAD=0 leaves them out (stock behaviour: scratch in PC memory).
+            if [ "${LARP_SMALL_BAR_UPLOAD:-1}" = 1 ]; then
+                export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}small_bar_gpu_upload"
+            fi ;;
     amd)    export VKD3D_FILTER_DEVICE_NAME="RX 5700" DXVK_FILTER_DEVICE_NAME="RX 5700"
             # Our RADV (tools-src/mesa-larp, patch beside its source): fragment barycentrics on RDNA1 in the
             # hardware's own vertex order, which the translator assumes. LARP_SYSTEM_MESA=1 for the system's.
