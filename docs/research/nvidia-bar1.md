@@ -107,3 +107,23 @@ The P40 VBIOS used is TechPowerUp 231406, 86.02.23.00.01, PG610 SKU 200, sha1 99
 - **No integrity field found in the IFR.** Whether the PMU's signed devinit verifies the IFR region is unknown.
 - **Prepared, not flashed:** `work/vbios/gp102-flash-bar1-16g.bin` = backup with the `0x10100c` op set to mask `0x7f8fffff`, value `0x80600000` (override + part2=6 = 16 GiB). It differs in 4 bytes.
 - **Flashing needs** nvflash (it may refuse a modified Pascal image) or an external SPI programmer (CH341A + SOIC-8 clip). The programmer is also the recovery path.
+
+## nvflash certificate check is software-side and patchable on Pascal (2026-12-05)
+
+Decompiled nvflash64.exe 5.370 (RE id 25518098c3bc; binary at work/nvflash/dl/). The BIOS-cert gate is entirely in nvflash software for the legacy (pre-Cert-2.0) path, which is what Pascal uses:
+
+- **`sub_1400DE610`** is the verification orchestrator. It calls **`sub_1401D36F0`** (the legacy cert verifier) and gates on the integer status:
+  - `== 8` → "BCRT Error: Certificate verification failed" → abort (return -1).
+  - `== 1` → "BCRT Error: VBIOS uncertified" / "Provide an Enthusiast Key" → abort (return -1).
+  - any other value → falls through to `return 0` = **success, write proceeds**.
+- **`sub_1401D36F0`** returns 1, 8, or its computed `v57`. On a bad cert it ends at `return 8`.
+- **Cert 2.0 is verified "by PMU"** (line 760: "BCRT: Start Certificate 2.0 verification by PMU") — i.e. in GPU silicon. That is why Turing+ cannot be bypassed by patching nvflash, but **Pascal (software path) can.** Matches the field reports (modified Pascal BIOSes boot when flashed by a programmer; nvflash refuses them only in software).
+- **The patch:** neuter the orchestrator's two abort comparisons (`==8`, `==1`) so neither is ever taken — the verifier still runs, only its abort decision is ignored. Equivalently, force `sub_1401D36F0` to return a value ∉ {1,8}.
+- **Does the cert even cover our edit?** Our 4 bytes are at flash 0x28, inside the IFR/NVGI block (0x0), before the first PCI image (0xa00). The x509 certs are at 0x1092f+. Whether the signed hash range includes the IFR is unresolved; the patch makes it moot.
+
+### To actually build it
+- The binary we would run is the **Linux `nvflash-linux-x64`, version 5.867.0** (work/nvflash/dl/) — newer than the 5.370 decomp. Same cert strings and logic.
+- In 5.867 the cert strings are reached via a pointer table, so objdump string-xref can't locate the gate. Needs a proper decomp/xref pass on the 5.867 Linux binary (IDA on dfo1) to get exact byte offsets.
+
+### Recovery caveat (unchanged by this)
+Flashing itself is safe: the card runs at its current 256 MiB BAR during the flash; the IFR change only takes effect at the next cold boot. The risk is that cold boot — a 16 GiB BAR could hang POST or the driver (as the live 16 GiB attempts did). Recovery from a POST hang still needs a hardware programmer. So the nvflash patch removes the programmer requirement for *flashing*, not necessarily for *recovery*.
