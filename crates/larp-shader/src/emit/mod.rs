@@ -112,6 +112,7 @@ mod lower;
 mod mesh_emu;
 mod made;
 mod own_bits;
+mod bary_gs;
 mod rect;
 mod sampler;
 mod shader;
@@ -128,6 +129,7 @@ pub use sampler::StaticSampler;
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, host_uses_wave32, set_emulate_barycentrics, set_host_max_wave,
 };
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

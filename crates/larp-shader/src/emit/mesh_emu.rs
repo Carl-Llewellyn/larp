@@ -647,7 +647,7 @@ fn find_mesh_output<'a>(outputs: &'a [MeshOutput], pi: &SigElement) -> Option<&'
 }
 
 /// Reads `(row, col, kind, interp)` tuples for `PSV0` input signature elements.
-fn psv_input_interps(psv: &[u8]) -> Vec<(u32, u8, u8, u8)> {
+pub(super) fn psv_input_interps(psv: &[u8]) -> Vec<(u32, u8, u8, u8)> {
     let Ok(info_size) = u32_at(psv, 0).map(|n| n as usize) else {
         return Vec::new();
     };
