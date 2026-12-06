@@ -18,6 +18,7 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 
+orig_args=("$@")
 profile=release series=x intro=0 rate=60 budget="" execute=1 tracy=0 sampler="" gdb=0 cmd=run
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -62,7 +63,15 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 export LARP_HOST_RT="${LARP_HOST_RT:-0}"
 export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}" DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
 case "$LARP_GPU" in
-    nvidia) export VKD3D_FILTER_DEVICE_NAME="GTX 1080" DXVK_FILTER_DEVICE_NAME="GTX 1080"
+    nvidia) # The 1080 Ti is kept for VFIO: tools/linux/nvidia.sh up binds it; its device files are root:nvgpu 0660,
+            # so the game (only) runs with that group, not the desktop.
+            if [ ! -e /dev/nvidia0 ]; then echo "1080 Ti not bound to nvidia: tools/linux/nvidia.sh up" >&2; exit 1; fi
+            if ! id -nG | tr " " "\n" | grep -qx nvgpu && [ -z "${LARP_NVGPU_REEXEC:-}" ]; then
+                exec sudo -n -E -u "$USER" -g nvgpu -- env PATH="$PATH" LARP_NVGPU_REEXEC=1 "$0" "${orig_args[@]}"
+            fi
+            export VKD3D_FILTER_DEVICE_NAME="GTX 1080" DXVK_FILTER_DEVICE_NAME="GTX 1080"
+            # PRIME render offload: rendered on the 1080 Ti, shown by the AMD card that drives the desktop.
+            export __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only
             export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 ;;
     amd)    export VKD3D_FILTER_DEVICE_NAME="RX 5700" DXVK_FILTER_DEVICE_NAME="RX 5700"
             # Our RADV (tools-src/mesa-larp, patch beside its source): fragment barycentrics on RDNA1 in the
