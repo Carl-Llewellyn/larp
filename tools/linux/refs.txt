@@ -83,3 +83,9 @@ https://github.com/Ybucaille/nativ64
 https://github.com/zeozeozeo/rpf9
 https://github.com/zortos293/XSEmu
 https://github.com/nvdriver/nvdriver
+https://github.com/microsoft/Xbox-GDK-Samples
+https://github.com/microsoft/GDK
+https://github.com/microsoft/DirectX-Graphics-Samples
+https://github.com/microsoft/DirectXShaderCompiler
+https://github.com/GPUOpen-Drivers/xgl
+https://github.com/GPUOpen-Tools/radeon_gpu_analyzer
