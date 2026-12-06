@@ -30,7 +30,7 @@ TRACY_CAPTURE="${TRACY_CAPTURE:-$LARP_TOOLS/tracy/build/capture/tracy-capture}"
 TRACY_CSVEXPORT="${TRACY_CSVEXPORT:-$LARP_TOOLS/tracy/build/csvexport/tracy-csvexport}"
 
 # Which GPU vkd3d-proton uses: nvidia (GTX 1080 Ti) or amd (RX 5700 XT, RADV).
-LARP_GPU="${LARP_GPU:-nvidia}"
+LARP_GPU="${LARP_GPU:-amd}"
 
 # RE host (IDA in docker `ida-pool`, Ghidra in docker `ghidra-mcp`).
 RE_HOST="${RE_HOST:-dfo1}"

@@ -18,8 +18,8 @@ Profile first, then replace Wine-hosted pieces where the profiles show they cost
 ```sh
 tools/linux/configure.sh /path/to/dump      # once: folder with game_scarlett_master.exe
 tools/linux/build.sh release                # or diag | tracy | dev  -> work/bin-<profile>/
-tools/linux/run.sh                          # Series X, 60 fps, GTX 1080 Ti; log work/logs/play.log
-tools/linux/run.sh --gpu amd --series-s     # RX 5700 XT (RADV); ray tracing is off on both cards (LARP_HOST_RT=0)
+tools/linux/run.sh                          # Series X, 60 fps, RX 5700 XT; log work/logs/play.log
+tools/linux/run.sh --gpu nvidia             # GTX 1080 Ti; ray tracing is off on both cards (LARP_HOST_RT=0)
 LARP_LOG=debug tools/linux/run.sh --profile diag
 ```
 
@@ -57,6 +57,8 @@ tools/linux/re.sh decomp 0x1234   # Hex-Rays via the daemon pool (RVA or EA)
 
 ## Target hardware (makwa)
 
-GTX 1080 Ti (11 GB, Pascal) is the primary target. Its limits: no ray queries (larp's RT path needs
-DXR tier 1.1 and switches itself off), no mesh shaders (larp falls back), no DLSS (use FSR), and
-slow FP16 arithmetic. The RX 5700 XT (RDNA1, 8 GB) is the comparison card.
+RX 5700 XT (RDNA1, 8 GB, RADV) is the development card: native wave64 like the console, an open driver we can
+patch, and it drives the display. The GTX 1080 Ti (Pascal, 11 GB, headless) is the comparison card and the one
+free for driver experiments. Neither has usable ray tracing or mesh shaders: larp's RT is off
+(`LARP_HOST_RT=0`) and it falls back from mesh shaders. Use the Series S profile or a lower stream budget if 8 GB
+is tight. Reasons: `docs/research/refs-pass1.md`.
