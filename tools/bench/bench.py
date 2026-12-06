@@ -262,7 +262,14 @@ class Watch:
         b = self.state
         busy = b["pipelines"]["making"] + b["pipelines"]["queued"]
         idle_for = time.time() - self.pipelines_zero_since if self.pipelines_zero_since else 0
-        if b["phase"] == "front" and b["sessions"] == 0 and busy == 0 and idle_for >= 10 and time.time() - self.last_press >= 4:
+        if b["phase"] == "front" and not getattr(self, "front_since", None):
+            self.front_since = time.time()
+        # front_wait: enter after that long in the front end even with pipelines still being made (a card
+        # that compiles slowly); the run's drops then include draws whose pipeline was not made yet.
+        waited = self.p.get("front_wait") and getattr(self, "front_since", None) \
+            and time.time() - self.front_since >= float(self.p["front_wait"])
+        if b["phase"] == "front" and b["sessions"] == 0 and (busy == 0 and idle_for >= 10 or waited) \
+                and time.time() - self.last_press >= 4:
             with open(self.control, "a") as f:
                 f.write("press A\n")
             self.last_press = time.time()
@@ -337,6 +344,8 @@ def cmd_enqueue(a):
     p.update({"gpu": a.gpu, "profile": a.profile or p.get("profile", "release"), "env": dict(e.split("=", 1) for e in a.env), "args": a.args})
     if a.timeout:
         p["timeout"] = a.timeout
+    if a.front_wait:
+        p["front_wait"] = a.front_wait
     for _ in range(a.count):
         jid = c.execute("INSERT INTO jobs(kind,params,status,created) VALUES(?,?,?,?)",
                         (a.kind, json.dumps(p), "queued", time.time())).lastrowid
@@ -464,7 +473,8 @@ def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
     e = sp.add_parser("enqueue"); e.add_argument("kind", choices=KINDS); e.add_argument("--gpu", default="amd")
-    e.add_argument("--profile"); e.add_argument("--timeout", type=int); e.add_argument("--count", type=int, default=1)
+    e.add_argument("--profile"); e.add_argument("--timeout", type=int)
+    e.add_argument("--front-wait", type=int, help="press A after this many seconds in the front end even while pipelines are made"); e.add_argument("--count", type=int, default=1)
     e.add_argument("--env", action="append", default=[], help="NAME=VALUE for the run"); e.add_argument("args", nargs="*")
     sp.add_parser("daemon"); sp.add_parser("status")
     r = sp.add_parser("runs"); r.add_argument("-n", type=int, default=20)

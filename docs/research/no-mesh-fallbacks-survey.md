@@ -18,6 +18,20 @@ after victory->larp renames). Nothing cherry-picks: port by hand, following thes
 | SSTGxf/ScarlettCompat | Rust `mesh-translator` (mesh_compute.rs, bary.rs) | - | - |
 | Ray tracing off: kalinizer/victory-polaris `VICTORY_GI_STANDIN_SKIP=1` skips ScreenProbes ray/trace/temporal/filter passes (counter clears kept so indirect args stay initialised); `VICTORY_SKIP_PIPELINES=39f0e9aeb156a61c` (CS_ScreenProbes_ActivateRays) | | | |
 
+## The larp family (same base as ours: merge, don't port)
+
+Stock larp `1c2a608` is byte-identical to our import (0533a0b) in draw.rs, host.rs, pipeline/host.rs, indirect.rs,
+emit/{lower,mod,shader,host}.rs. Its forks' commits apply to our tree almost directly.
+
+| Fork | Relevant | Commits |
+|---|---|---|
+| gamingwithhomie/larp (CNF Build, v1.1.6; the reddit GTX 1650 "custom CNF v1.1.6 non-RT" build is from this) | **UMA memory**: `heapfeed.rs` feeds the title's graphics heap (0x10340000+0xae00000) into one GPU buffer over the async copy queue at the title's announcements (no page guards/diffing/readbacks); `sparse.rs` tiled resources for BVH/position pools/streamed geometry; `texheap.rs` pooled placed textures in 64 MB heaps; disk-backed PSO release (~11.7 GB RAM); Series S mode fixes; pipeline wait budget; never budget-drop one-time LUT pipelines (#335). RT always on when the GPU has it; no non-RT switch upstream. No mesh emulation (targets mesh-capable cards). | 85b5b41 base; see `git log` |
+| PhialsBasement/larp-linux | Proton/RADV run scripts; `LARP_RT=0` (no BVH hooks; RQ programs still dropped: same as our LARP_HOST_RT=0); copy batching, heap-table fast paths (LARP_OPT_*) | da92e2d, 309d455, 7c0e769, 75e2987 |
+| ka1qux/clancy-larp (from larp-amd a02f916; 34k lines from ours) | heap sizing (CLANCY_HEAP_MB, tiles in own heaps, 32 MB texture heaps), wave64 retry without stall guard | 2201598, 00419f9 |
+
+No larp-family fork has mesh emulation, Pascal barycentrics or a title-level RT-off path (searched GitHub 2026-12-06).
+Reddit itself is not fetchable from here (blocked); the build is identified from its own description.
+
 Plan for larp: mesh emulation after yoraudev 9bfe067 (the original, cleanest; closest to larp of the candidates), with
 rx580's fixes (1D dispatch, OOB cull, wave32 path) and GabeGTA6 da2af1f for Pascal barycentrics. RT off after
 polaris's ScreenProbes skip. Develop and test on the 1080 Ti (a hang there does not take the display down).
