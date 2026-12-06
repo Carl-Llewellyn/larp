@@ -72,6 +72,25 @@ def sha_file(path, n=16):
         return "missing"
 
 
+SESSION_VARS = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP")
+
+
+def session_env():
+    """The graphical session's variables, from the user manager (the session imports them at login). The daemon
+    starts at boot (lingering), before any login, so its own environment has no display."""
+    out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True).stdout
+    env = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    return {k: env[k] for k in SESSION_VARS if k in env}
+
+
+def session_up():
+    """A graphical session is up: its Wayland socket exists."""
+    e = session_env()
+    rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return bool(e.get("WAYLAND_DISPLAY")) and Path(rt, e["WAYLAND_DISPLAY"]).exists()
+
+
 def fingerprint(p):
     """Everything that can change a run's result besides the title: larp's exe, the Vulkan driver run.sh selects
     (the library itself, by hash), vkd3d-proton and DXVK, Wine, and the switches."""
@@ -152,6 +171,7 @@ class Watch:
 
     def start(self):
         env = dict(os.environ)
+        env.update(session_env())
         env.update(self.p.get("env", {}))
         env["LARP_BEACON"] = winpath(self.beacon)
         env["LARP_INPUT_CONTROL"] = winpath(self.control)
@@ -339,6 +359,11 @@ def cmd_daemon(a):
             time.sleep(5)
             continue
         j = c.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+        if j and not session_up():
+            STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True,
+                                          "waiting": "no graphical session (login) yet"}))
+            time.sleep(5)
+            continue
         if not j:
             STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True}))
             time.sleep(3)
