@@ -69,6 +69,12 @@ case "$LARP_GPU" in
     *) echo "--gpu nvidia|amd" >&2; exit 1 ;;
 esac
 
+if [ -n "$sampler" ] && [ "$(cat /proc/sys/kernel/perf_event_paranoid)" -gt 1 ]; then
+    echo "$sampler needs kernel.perf_event_paranoid <= 1 (now $(cat /proc/sys/kernel/perf_event_paranoid));" >&2
+    echo "this kernel refuses even user-space sampling above that. See tools/linux/README.md (Profiling)." >&2
+    exit 1
+fi
+
 args=()
 if [ "$cmd" = run ]; then
     title="$(larp_title_exe)"
