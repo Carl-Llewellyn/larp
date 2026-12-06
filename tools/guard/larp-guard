@@ -108,6 +108,7 @@ status() {
     echo "guard: $(systemctl --user is-active larp-guard)  tmux: $(tmux_c has-session -t $TMUX_SESSION 2>/dev/null && echo up || echo down)  claude: $(claude_running && echo running || echo not running)"
     echo "hyprland (user): $(user_hyprland_pids | tr '\n' ' ')"
     [[ -f $BENCH/pause ]] && echo "bench queue PAUSED: $(cat "$BENCH/pause")"
+    [[ -f $STATE/claude-remote ]] && echo "claude runs on: $(cat "$STATE/claude-remote") (not restarted here)"
     [[ -f $STATE/resume-needed ]] && echo "resume needed: $(cat "$STATE/resume-reason" 2>/dev/null)"
     echo "recent events:"; tail -5 "$EVENTS" 2>/dev/null | while IFS=$'\t' read -r t k d; do echo "  $(date -d @"$t" '+%F %T') $k: $d"; done
     echo "log:"; tail -5 "$LOG" 2>/dev/null | sed 's/^/  /'
@@ -119,7 +120,7 @@ run() {
     since=$(date '+%F %T')
     # After a boot this service starts early: resume Claude if a reboot was ours
     # or if Claude simply is not running (it was killed with the old session).
-    if [[ -f $STATE/resume-needed ]] && ! claude_running; then
+    if [[ ! -f $STATE/claude-remote && -f $STATE/resume-needed ]] && ! claude_running; then
         start_claude "$(cat "$STATE/resume-reason" 2>/dev/null || echo restart)"
         rm -f "$STATE/resume-needed"
     fi
@@ -164,14 +165,14 @@ run() {
             no_session_since=""
         fi
 
-        # 4. Claude.
-        if [[ -f $STATE/resume-needed ]] && ! claude_running; then
+        # 4. Claude (not when it runs on another machine: $STATE/claude-remote).
+        if [[ ! -f $STATE/claude-remote && -f $STATE/resume-needed ]] && ! claude_running; then
             start_claude "$(cat "$STATE/resume-reason" 2>/dev/null || echo crash)"
             rm -f "$STATE/resume-needed"
         fi
 
         # 5. A terminal on the Claude tmux, once per Hyprland instance.
-        if [[ -n $pids && -z $safe ]] && tmux_c has-session -t "$TMUX_SESSION" 2>/dev/null &&
+        if [[ ! -f $STATE/claude-remote && -n $pids && -z $safe ]] && tmux_c has-session -t "$TMUX_SESSION" 2>/dev/null &&
             [[ -z $(tmux_c list-clients -t "$TMUX_SESSION" 2>/dev/null) ]] && hypr_env; then
             if [[ $attached_for != "$HYPRLAND_INSTANCE_SIGNATURE" ]]; then
                 attached_for=$HYPRLAND_INSTANCE_SIGNATURE
