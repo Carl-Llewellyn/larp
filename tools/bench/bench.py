@@ -346,6 +346,8 @@ def cmd_enqueue(a):
         p["timeout"] = a.timeout
     if a.front_wait:
         p["front_wait"] = a.front_wait
+    if a.hold is not None:
+        p["hold"] = a.hold
     for _ in range(a.count):
         jid = c.execute("INSERT INTO jobs(kind,params,status,created) VALUES(?,?,?,?)",
                         (a.kind, json.dumps(p), "queued", time.time())).lastrowid
@@ -475,6 +477,7 @@ def main():
     e = sp.add_parser("enqueue"); e.add_argument("kind", choices=KINDS); e.add_argument("--gpu", default="amd")
     e.add_argument("--profile"); e.add_argument("--timeout", type=int)
     e.add_argument("--front-wait", type=int, help="press A after this many seconds in the front end even while pipelines are made"); e.add_argument("--count", type=int, default=1)
+    e.add_argument("--hold", type=int, help="seconds to stay at the goal phase (default per kind)")
     e.add_argument("--env", action="append", default=[], help="NAME=VALUE for the run"); e.add_argument("args", nargs="*")
     sp.add_parser("daemon"); sp.add_parser("status")
     r = sp.add_parser("runs"); r.add_argument("-n", type=int, default=20)

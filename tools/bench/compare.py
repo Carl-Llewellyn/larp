@@ -3,6 +3,7 @@
 window (from the bench DB's phases), side by side.
 
     tools/bench/compare.py RUN [RUN ...]
+    tools/bench/compare.py --card RUN [RUN ...]   the card's time by program (runs with LARP_CARD_TIMES=1)
 
 Only lines logged while the run was in_game count (never the menu or loading). Groups:
   frame      what the host report says a frame took, and how much of it larp spent preparing
@@ -88,7 +89,48 @@ def collect(run):
     return gpu, values, seconds
 
 
+CARD = re.compile(r"the card's time by what ran .*?per frame over ([\d.]+) frames")
+WORK = re.compile(r"(.*) ([\d.]+) \(([\d.]+), ([\d.]+)\)$")
+
+
+def card_times(run):
+    """Per kind of card work, the share of the in_game wall time it kept the card busy (%), from
+    LARP_CARD_TIMES reports logged in_game: robust to frames of very different lengths."""
+    c = sqlite3.connect(DB)
+    log, spans = window(c, run)
+    sums, frames = {}, 0.0
+    with open(log, errors="replace") as f:
+        for line in f:
+            if "the card's time by what ran" not in line:
+                continue
+            line = ANSI.sub("", line)
+            m = TS.match(line)
+            t = dt.datetime.fromisoformat(m.group(1)).replace(tzinfo=dt.timezone.utc).timestamp() if m else 0
+            if not any(a <= t < b for a, b in spans):
+                continue
+            n = float(CARD.search(line).group(1))
+            heavy = line.split("the longest stretch in ms): ", 1)[1].split("; the draws of all pipelines", 1)[0]
+            for item in heavy.split("; "):
+                if w := WORK.match(item.strip()):
+                    sums[w.group(1)] = sums.get(w.group(1), 0.0) + float(w.group(2)) * n
+            frames += n
+    seconds = sum(b - a for a, b in spans if b != float("inf")) or 1.0
+    return {k: v / (seconds * 10.0) for k, v in sums.items()}, frames
+
+
+def card_main(runs):
+    data = [card_times(r) for r in runs]
+    print(f"{'card work, % of in_game wall time (top-40 per report)':60}" + "".join(f"{'run ' + str(r):>11}" for r in runs))
+    print(f"{'frames':60}" + "".join(f"{n:>11.0f}" for _, n in data))
+    keys = sorted({k for d, _ in data for k in d}, key=lambda k: -max(d.get(k, 0) for d, _ in data))
+    for k in keys[:40]:
+        print(f"{k[:60]:60}" + "".join(f"{d.get(k, 0):>11.2f}" for d, _ in data))
+    print(f"{'sum of listed':60}" + "".join(f"{sum(d.values()):>11.1f}" for d, _ in data))
+
+
 def main():
+    if sys.argv[1:2] == ["--card"]:
+        return card_main([int(a) for a in sys.argv[2:]])
     runs = [int(a) for a in sys.argv[1:]]
     if not runs:
         sys.exit(__doc__)
