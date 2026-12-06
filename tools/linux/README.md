@@ -19,7 +19,7 @@ Profile first, then replace Wine-hosted pieces where the profiles show they cost
 tools/linux/configure.sh /path/to/dump      # once: folder with game_scarlett_master.exe
 tools/linux/build.sh release                # or diag | tracy | dev  -> work/bin-<profile>/
 tools/linux/run.sh                          # Series X, 60 fps, GTX 1080 Ti; log work/logs/play.log
-tools/linux/run.sh --gpu amd --series-s     # RX 5700 XT (RADV, emulated RT)
+tools/linux/run.sh --gpu amd --series-s     # RX 5700 XT (RADV, emulated RT via radv_emulate_rt)
 LARP_LOG=debug tools/linux/run.sh --profile diag
 ```
 

@@ -63,7 +63,7 @@ case "$LARP_GPU" in
     nvidia) export VKD3D_FILTER_DEVICE_NAME="GTX 1080" DXVK_FILTER_DEVICE_NAME="GTX 1080"
             export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 ;;
     amd)    export VKD3D_FILTER_DEVICE_NAME="RX 5700" DXVK_FILTER_DEVICE_NAME="RX 5700"
-            export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}emulate_rt" ;;
+            export radv_emulate_rt="${radv_emulate_rt:-true}" ;;   # Mesa 26: ray query + RT pipelines in software on RDNA1
     *) echo "--gpu nvidia|amd" >&2; exit 1 ;;
 esac
 
