@@ -299,6 +299,29 @@ class Watch:
         # Wine leaves its server; the title's process is ours to end if it outlived run.sh.
         subprocess.run(["pkill", "-f", r"bin-[a-z]+/larp\.exe"], check=False)
 
+    def card_clocks(self):
+        """Every 10 s on an NVIDIA run, the card's power state and clocks as a sample ("nv"), so a
+        run whose card sat throttled (P8, a power cap) is never taken for a measurement."""
+        if self.p.get("gpu") != "nvidia" or time.time() - getattr(self, "nv_last", 0) < 10:
+            return
+        self.nv_last = time.time()
+        q = "pstate,clocks.gr,clocks.mem,utilization.gpu,power.draw,clocks_throttle_reasons.active"
+        r = subprocess.run(["sudo", "-n", "nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return
+        f = [v.strip() for v in r.stdout.strip().split(",")]
+        if len(f) < 6:
+            return
+        nv = {"pstate": f[0], "mhz": float(f[1]), "mem_mhz": float(f[2]), "util": float(f[3]),
+              "watts": float(f[4]) if f[4].replace(".", "").isdigit() else None, "reasons": f[5]}
+        self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, self.phase or "?",
+                                                              json.dumps({"nv": nv})))
+        if self.phase == "in_game" and nv["util"] >= 50:
+            self.nv_busy = getattr(self, "nv_busy", 0) + 1
+            if nv["mhz"] < 1000:
+                self.nv_slow = getattr(self, "nv_slow", 0) + 1
+
     def go(self):
         self.start()
         reason = None
@@ -306,9 +329,15 @@ class Watch:
             time.sleep(1)
             self.read_log()
             self.read_beacon()
+            self.card_clocks()
             self.drive()
             self.write_status()
             reason = self.done_reason()
+        if getattr(self, "nv_slow", 0) > getattr(self, "nv_busy", 0) / 4:
+            self.c.execute("INSERT INTO notes VALUES(?,?,?)", (self.run, time.time() - self.t0,
+                           f"NOT A MEASUREMENT: the NVIDIA card ran under 1000 MHz in {self.nv_slow} of "
+                           f"{self.nv_busy} busy in_game samples (throttled: power cap, cables, P8)"))
+            self.mark("throttled", f"card under 1000 MHz busy in_game {self.nv_slow}/{self.nv_busy}")
         stopped_by_us = reason != "exited"
         self.mark("stopping", reason)
         self.stop()

@@ -171,6 +171,15 @@ def places(run):
     return f"{mean[0]:.0f},{mean[1]:.0f},{mean[2]:.0f} {100 * len(fs) / sum(map(len, seen.values())):.0f}%"
 
 
+def card_mhz(run):
+    """Median core clock of an NVIDIA run's busy in_game samples (bench.py's "nv" samples)."""
+    c = sqlite3.connect(DB)
+    v = [json.loads(d)["nv"]["mhz"] for (d,) in c.execute(
+        "select data from samples where run_id=? and phase='in_game' and data like '{\"nv\"%'", (run,))
+        if json.loads(d)["nv"]["util"] >= 50]
+    return f"{statistics.median(v):.0f}" if v else "-"
+
+
 def main():
     global AT
     if "--at" in sys.argv:
@@ -187,6 +196,7 @@ def main():
     print(f"{'':{width}}" + "".join(f"{'run ' + str(r):>14}" for r in runs))
     print(f"{'card':{width}}" + "".join(f"{g:>14}" for g, _, _ in data))
     print(f"{'in_game seconds':{width}}" + "".join(f"{s:>14.0f}" for _, _, s in data))
+    print(f"{'card MHz (NVIDIA, busy in_game)':{width}}" + "".join(f"{card_mhz(r):>14}" for r in runs))
     print(f"{'where (focus, share of in_game)':{width}}" + "".join(f"{places(r) or '-':>22}" for r in runs))
     group = None
     for g, n, _ in COMPILED:
