@@ -531,6 +531,7 @@ fn take_map_inputs() -> (Option<DragStep>, i32) {
 /// map's cursor where the mouse is, and apply the drag and the wheel.
 unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
+        eprintln!("larp: mapmouse map_cam_returned: a return with no call of its own on this thread; stopping");
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
