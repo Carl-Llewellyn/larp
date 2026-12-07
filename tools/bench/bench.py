@@ -270,6 +270,14 @@ class Watch:
             return
         b = self.state
         busy = b["pipelines"]["making"] + b["pipelines"]["queued"]
+        # A larp that ends its hold before every pipeline is made (LARP_HOLD_DRAWN_ONLY) says so: enter
+        # 10 s after its release, the rest being made beside the title.
+        pl = b["pipelines"]
+        if pl.get("held") is False and pl["made"] + pl["loaded"] > 0 and busy > 0:
+            self.released_since = getattr(self, "released_since", None) or time.time()
+        else:
+            self.released_since = None
+        released = self.released_since is not None and time.time() - self.released_since >= 10
         idle_for = time.time() - self.pipelines_zero_since if self.pipelines_zero_since else 0
         if b["phase"] == "front" and not getattr(self, "front_since", None):
             self.front_since = time.time()
@@ -277,7 +285,7 @@ class Watch:
         # that compiles slowly); the run's drops then include draws whose pipeline was not made yet.
         waited = self.p.get("front_wait") and getattr(self, "front_since", None) \
             and time.time() - self.front_since >= float(self.p["front_wait"])
-        if b["phase"] == "front" and b["sessions"] == 0 and (busy == 0 and idle_for >= 10 or waited) \
+        if b["phase"] == "front" and b["sessions"] == 0 and (busy == 0 and idle_for >= 10 or waited or released) \
                 and time.time() - self.last_press >= 4:
             with open(self.control, "a") as f:
                 f.write("press A\n")

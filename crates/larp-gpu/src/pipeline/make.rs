@@ -52,6 +52,8 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Counted in [`ESSENTIAL`] while queued or being made ([`hold_drawn_only`]).
+    essential: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -83,6 +85,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            essential: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -102,6 +105,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            essential: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -1003,7 +1007,7 @@ fn make_here(p: &Pending) {
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1228,6 +1232,35 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// Queued or being made, of the pipelines [`hold_drawn_only`] waits for.
+static ESSENTIAL: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_HOLD_DRAWN_ONLY=1` (off unless set; needs an earlier run's
+/// `drawn-pipelines.txt`): the holds at the menu ([`holding_input`]) and
+/// at the render phases ([`wait_until_all_made`]) wait only for the
+/// compute pipelines and the graphics ones draws asked for in earlier runs,
+/// which are made first; the rest (some 90,000 of which a session draws a
+/// few hundred) are made beside the title, and a draw that asks for one
+/// puts it ahead of the queue ([`ready`]). With a new cache (a new
+/// translator, vkd3d-proton or driver) the start then takes minutes, not
+/// the hour and a half of the whole set on the 1080 Ti.
+fn hold_drawn_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("LARP_HOLD_DRAWN_ONLY").is_some_and(|v| v == "1");
+        let listed = asked && !super::created::drawn().is_empty();
+        if asked {
+            tracing::info!(on = listed, "pipelines: the holds wait only for computes and pipelines drawn before (LARP_HOLD_DRAWN_ONLY)");
+        }
+        listed
+    })
+}
+
+/// Whether `p` is one [`hold_drawn_only`] waits for.
+fn essential(p: &Pending) -> bool {
+    p.computes() || drawn_before(&p.key)
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -1249,7 +1282,8 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    let left = || if hold_drawn_only() { ESSENTIAL.load(Ordering::Relaxed) } else { WAITING.load(Ordering::Relaxed) };
+    while left() > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
@@ -1264,7 +1298,10 @@ pub fn wait_until_all_made() {
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
+    if p.essential.swap(false, Ordering::Relaxed) {
+        ESSENTIAL.fetch_sub(1, Ordering::Relaxed);
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -1314,7 +1351,8 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
-            if waiting == 0 {
+            let essentials_made = hold_drawn_only() && ESSENTIAL.load(Ordering::Relaxed) == 0;
+            if waiting == 0 || (hold && essentials_made) {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
@@ -1326,11 +1364,14 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    if waiting != 0 {
+                        tracing::info!(left = waiting, "pipelines: the rest are made beside the title (LARP_HOLD_DRAWN_ONLY)");
+                    }
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
                 }
-                if !HOLD.load(Ordering::Relaxed) {
+                if !HOLD.load(Ordering::Relaxed) && waiting == 0 {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -1341,6 +1382,12 @@ fn progress() {
                 }
             } else {
                 empty_since = None;
+            }
+            if !hold && hold_drawn_only() {
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                continue;
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
@@ -1466,6 +1513,9 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    /// Graphics pipelines draws asked for in earlier runs, with
+    /// [`hold_drawn_only`]: made before the rest.
+    drawn_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
@@ -1474,6 +1524,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            drawn_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
         }
@@ -1491,6 +1542,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if hold_drawn_only() && drawn_before(&p.key) {
+            self.drawn_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1505,6 +1558,10 @@ impl Queue {
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| {
+                std::iter::from_fn(|| self.drawn_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| {
@@ -1536,6 +1593,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            if hold_drawn_only() && essential(p) && !p.essential.swap(true, Ordering::Relaxed) {
+                ESSENTIAL.fetch_add(1, Ordering::Relaxed);
+            }
         }
         AVAILABLE.notify_one();
     }
@@ -1705,7 +1765,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(&p);
                     }
                 });
             if let Err(e) = spawned {
@@ -1961,6 +2021,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            emu: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
