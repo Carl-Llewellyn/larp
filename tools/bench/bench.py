@@ -299,6 +299,15 @@ class Watch:
         # Wine leaves its server; the title's process is ours to end if it outlived run.sh.
         subprocess.run(["pkill", "-f", r"bin-[a-z]+/larp\.exe"], check=False)
 
+    def x_display_event(self):
+        try:
+            with open(self.log or "", "rb") as f:
+                f.seek(0, 2); f.seek(max(0, f.tell() - 8192))
+                tail = f.read().decode(errors="replace")
+        except OSError:
+            return False
+        return "X Error of failed request" in tail and "RANDR" in tail
+
     def card_clocks(self):
         """Every 10 s on an NVIDIA run, the card's power state and clocks as a sample ("nv"), so a
         run whose card sat throttled (P8, a power cap) is never taken for a measurement."""
@@ -345,6 +354,16 @@ class Watch:
         code = self.proc.returncode
         status = ("ok" if reason.startswith("reached") else "stopped" if reason == "stopped by request"
                   else "crashed" if not stopped_by_us else "failed")
+        if status == "crashed" and self.x_display_event():
+            # Wine ends the process on an X error from the display going away (a monitor asleep
+            # or switched off: RandR asked about an output that is gone). Not the title's crash:
+            # run the job again, once.
+            status, reason = "interrupted", "X display event (RandR), job queued again"
+            p = json.loads(self.job["params"])
+            if not p.get("x_retry"):
+                p["x_retry"] = 1
+                self.c.execute("INSERT INTO jobs(kind,params,status,created) VALUES(?,?,?,?)",
+                               (self.job["kind"], json.dumps(p), "queued", time.time()))
         self.c.execute("UPDATE runs SET ended=?,status=?,end_reason=?,exit_code=? WHERE id=?",
                        (time.time(), status, reason, code, self.run))
         self.mark("ended", f"{status}: {reason}, exit {code}")
