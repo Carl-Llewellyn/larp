@@ -103,12 +103,13 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
+/// Computes the 2 MiB-aligned UI memory pool size for two legacy UI surfaces
+/// and two UI targets, all of the output's `w x h` (the settings give the
+/// legacy UI the output's size: `larp_hle::settings`), RGBA8 64 KiB-tiled
+/// (`SW_64KB_D_X`, 128x128 px/tile). The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+    ui_pool_bytes_for_layout((w, h), (w, h))
 }
 
 pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
@@ -250,8 +251,9 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     if blake3_hex != RETAIL_BUILD {
         return;
     }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+    // Stock Series X @ 3840x2160 (legacy flag 0) needs no patch. Series S @ 1920x1080 does now: its
+    // stock pool holds 4K legacy surfaces, and the legacy UI takes the output's size.
+    if !series_s && (w, h) == (3840, 2160) {
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
@@ -306,11 +308,14 @@ mod ui_pool_tests {
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        // Two 4K legacy surfaces plus two output targets (the stock Series S layout).
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (1920, 1080)), 0x0520_0000); // 82 MiB (Series S stock)
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (2560, 1440)), 0x05E0_0000); // 94 MiB (Darner 1440p)
+        // The legacy UI at the output's size: four output-sized surfaces.
+        assert_eq!(ui_pool_bytes_for(1920, 1080), 34 << 20);
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 60 << 20);
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 128 << 20);
+        assert_eq!(ui_pool_bytes_for(1280, 720), 16 << 20);
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
