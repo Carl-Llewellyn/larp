@@ -4,6 +4,7 @@ window (from the bench DB's phases), side by side.
 
     tools/bench/compare.py RUN [RUN ...]
     tools/bench/compare.py --card RUN [RUN ...]   the card's time by program (runs with LARP_CARD_TIMES=1)
+    ... --at X,Y                                   only while the run's focus stood within 50 units of X,Y
 
 Only lines logged while the run was in_game count (never the menu or loading). Groups:
   frame      what the host report says a frame took, and how much of it larp spent preparing
@@ -50,11 +51,35 @@ METRICS = [
 COMPILED = [(g, n, re.compile(r)) for g, n, r in METRICS]
 
 
+AT = None  # (x, y): only the time the run's focus stood within 50 units of it (--at x,y)
+
+
+def at_spans(c, run, started):
+    """Stretches of in_game beacon samples whose focus is within 50 units of AT (wall clock)."""
+    spans, begin, last = [], None, None
+    for t, data in c.execute("select t, data from samples where run_id=? order by t", (run,)):
+        b = json.loads(data)
+        if "focus" not in b:
+            continue
+        f = b["focus"]
+        here = b.get("phase") == "in_game" and f is not None and abs(f[0] - AT[0]) < 50 and abs(f[1] - AT[1]) < 50
+        if here and begin is None:
+            begin = t
+        elif not here and begin is not None:
+            spans.append((started + begin, started + t)); begin = None
+        last = t
+    if begin is not None:
+        spans.append((started + begin, started + last))
+    return spans
+
+
 def window(c, run):
     row = c.execute("select log, started, kind from runs where id=?", (run,)).fetchone()
     if not row:
         sys.exit(f"no run {run}")
     log, started, _ = row
+    if AT:
+        return Path(log), at_spans(c, run, started)
     phases = c.execute("select t, phase from phases where run_id=? order by t", (run,)).fetchall()
     spans, begin = [], None
     for t, ph in phases:
@@ -147,6 +172,11 @@ def places(run):
 
 
 def main():
+    global AT
+    if "--at" in sys.argv:
+        i = sys.argv.index("--at")
+        AT = tuple(float(v) for v in sys.argv[i + 1].split(",")[:2])
+        del sys.argv[i:i + 2]
     if sys.argv[1:2] == ["--card"]:
         return card_main([int(a) for a in sys.argv[2:]])
     runs = [int(a) for a in sys.argv[1:]]
