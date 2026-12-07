@@ -958,9 +958,24 @@ fn corner_index_mask() -> u32 {
     }
 }
 
-/// A console wave64 compute program for a host of 32-lane waves, exact and without a group
-/// barrier in its body: the program as the console runs it, each host thread running two
-/// console lanes.
+/// Whether `v_movrels_b32` reads lower as the linear compare-and-select chain instead of the
+/// binary select tree (`LARP_MOVRELS_CHAIN=1`; part of the shader cache's key): NVIDIA's
+/// compiler under vkd3d-proton faults in `vkCreateComputePipelines` on some programs' trees.
+pub fn movrels_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MOVRELS_CHAIN").is_some_and(|v| v == "1"))
+}
+
+/// Whether every console wave64 compute program that would have its two host waves meet or
+/// exchange through group memory on a 32-lane host is tried as [`lane_pairs`] first
+/// (`LARP_LANE_PAIRS=1`; part of the shader cache's key).
+pub fn lane_pairs_everywhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LANE_PAIRS").is_some_and(|v| v == "1"))
+}
+
+/// A console wave64 compute program for a host of 32-lane waves, exact: the program as the
+/// console runs it, each host thread running two console lanes.
 ///
 /// Every branch on a lane mask is taken by the whole wave ([`structure::structure_wide`]
 /// with all of them), so the lanes of a wave stay together from the first instruction to the
@@ -970,17 +985,9 @@ fn corner_index_mask() -> u32 {
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves that uses no group memory (the console waves of
-/// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
-/// Whether every console wave64 compute program that would have its two host waves meet or
-/// exchange through group memory on a 32-lane host is tried as [`lane_pairs`] first
-/// (`LARP_LANE_PAIRS=1`; part of the shader cache's key).
-pub fn lane_pairs_everywhere() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_LANE_PAIRS").is_some_and(|v| v == "1"))
-}
-
+/// For a thread group of whole console waves (each a host wave of the group's `threads / 2`
+/// host threads); group memory and group barriers as the pairing's notes say
+/// (`bitcode::pairs`).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =

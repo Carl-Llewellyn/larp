@@ -77,6 +77,7 @@ fn build() -> &'static [u8; 32] {
         // And whether pixel programs read barycentrics from inputs of ours.
         hash.update(&[u8::from(larp_shader::emit::barycentrics_emulated())]);
         hash.update(&[u8::from(larp_shader::emit::lane_pairs_everywhere())]);
+        hash.update(&[u8::from(larp_shader::emit::movrels_chain())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
