@@ -14,8 +14,13 @@
 //! pause), `building` (inside the render phases' creation after the start
 //! press, which waits for every pipeline), `in_game` (the in-game tick ran
 //! in the last half second).
+//!
+//! `focus` is where the title's world is centred (its streaming focus, the
+//! camera's or the player's place), read from the title's own global as
+//! its leaf `world_focus_position_q` decodes it: a fixed place to profile
+//! from, and a way to tell two runs stood in the same spot.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +29,32 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 static BUILDING: AtomicBool = AtomicBool::new(false);
 static SESSIONS: AtomicU64 = AtomicU64::new(0);
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// The title's packed focus (16 bytes) and its scale (four f32), 0 if this build has no table.
+static FOCUS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Where the title keeps its focus in this mapping (`larp_game::hooks::Focus`).
+pub fn focus_at(packed: usize, scale: usize) {
+    FOCUS[1].store(scale, Relaxed);
+    FOCUS[0].store(packed, Relaxed);
+}
+
+/// The focus as `world_focus_position_q` makes it: lane i is the lane's f32
+/// plus the i16 in word 6 or 7 (i even or odd) times scale i.
+fn focus() -> Option<[f32; 3]> {
+    let (packed, scale) = (FOCUS[0].load(Relaxed), FOCUS[1].load(Relaxed));
+    if packed == 0 || scale == 0 {
+        return None;
+    }
+    // SAFETY: both are in the title's mapped image (its hook table names
+    // them for this build); the update thread rewrites the packed lanes
+    // as we read, which can tear a reading and nothing more.
+    let (lanes, scales) = unsafe {
+        (std::ptr::read_volatile(packed as *const [u32; 4]), std::ptr::read_volatile(scale as *const [f32; 4]))
+    };
+    let coarse = [(lanes[3] & 0xFFFF) as u16 as i16, (lanes[3] >> 16) as u16 as i16];
+    let p: [f32; 3] = std::array::from_fn(|i| f32::from_bits(lanes[i]) + f32::from(coarse[i % 2]) * scales[i]);
+    p.iter().all(|v| v.is_finite()).then_some(p)
+}
 
 fn now_us() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_micros() as u64
@@ -88,8 +119,9 @@ pub fn start() {
                 let Some(path) = &path else { continue };
                 let (ticks, frames) = (TICKS.load(Relaxed), FRAMES.load(Relaxed));
                 let dt = then.elapsed().as_secs_f64().max(1e-3);
+                let focus = focus().map_or("null".to_owned(), |[x, y, z]| format!("[{x:.2},{y:.2},{z:.2}]"));
                 let json = format!(
-                    "{{\"pid\":{},\"t\":{:.3},\"phase\":\"{p}\",\"ticks\":{ticks},\"frames\":{frames},\"tick_hz\":{:.2},\"frame_hz\":{:.2},\"sessions\":{},\"pipelines\":{{\"made\":{made},\"loaded\":{loaded},\"making\":{making},\"queued\":{waiting}}}}}\n",
+                    "{{\"pid\":{},\"focus\":{focus},\"t\":{:.3},\"phase\":\"{p}\",\"ticks\":{ticks},\"frames\":{frames},\"tick_hz\":{:.2},\"frame_hz\":{:.2},\"sessions\":{},\"pipelines\":{{\"made\":{made},\"loaded\":{loaded},\"making\":{making},\"queued\":{waiting}}}}}\n",
                     std::process::id(),
                     now_us() as f64 / 1e6,
                     (ticks - ticks_then) as f64 / dt,

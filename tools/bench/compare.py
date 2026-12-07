@@ -13,6 +13,7 @@ Only lines logged while the run was in_game count (never the menu or loading). G
   settles    synchronisation stalls (title memory read back, waits)
 """
 import datetime as dt
+import json
 import re
 import sqlite3
 import statistics
@@ -128,6 +129,23 @@ def card_main(runs):
     print(f"{'sum of listed':60}" + "".join(f"{sum(d.values()):>11.1f}" for d, _ in data))
 
 
+def places(run):
+    """Where the run stood in_game, from the beacon's focus in its samples: places 50 units
+    apart, the one it spent most samples at, and its share; None if no build reported a focus."""
+    c = sqlite3.connect(DB)
+    seen = {}
+    for (data,) in c.execute("select data from samples where run_id=? and phase='in_game'", (run,)):
+        f = json.loads(data).get("focus")
+        if f:
+            key = tuple(round(v / 50) * 50 for v in f[:2])
+            seen.setdefault(key, []).append(f)
+    if not seen:
+        return None
+    key, fs = max(seen.items(), key=lambda kv: len(kv[1]))
+    mean = [sum(f[i] for f in fs) / len(fs) for i in range(3)]
+    return f"{mean[0]:.0f},{mean[1]:.0f},{mean[2]:.0f} {100 * len(fs) / sum(map(len, seen.values())):.0f}%"
+
+
 def main():
     if sys.argv[1:2] == ["--card"]:
         return card_main([int(a) for a in sys.argv[2:]])
@@ -139,6 +157,7 @@ def main():
     print(f"{'':{width}}" + "".join(f"{'run ' + str(r):>14}" for r in runs))
     print(f"{'card':{width}}" + "".join(f"{g:>14}" for g, _, _ in data))
     print(f"{'in_game seconds':{width}}" + "".join(f"{s:>14.0f}" for _, _, s in data))
+    print(f"{'where (focus, share of in_game)':{width}}" + "".join(f"{places(r) or '-':>22}" for r in runs))
     group = None
     for g, n, _ in COMPILED:
         if g != group:

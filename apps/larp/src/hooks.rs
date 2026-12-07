@@ -1102,6 +1102,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
         ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),
     ];
+    if let Some(f) = hooks.and_then(|h| h.focus) {
+        crate::beacon::focus_at(base + f.packed, base + f.scale);
+    }
     for (name, function, replacement, original, without) in places {
         let Some(f) = function else {
             tracing::warn!("hook: none for this build ({name}): {without}");

@@ -1172,6 +1172,11 @@ impl AudioMixUnlock {
         code[2..].copy_from_slice(&rel.to_le_bytes());
         Some(code)
     }
+
+#[derive(Debug, Clone, Copy)]
+pub struct Focus {
+    pub packed: usize,
+    pub scale: usize,
 }
 
 /// The hooks of one build.
@@ -1202,6 +1207,12 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    /// Where the world's focus is, as the title keeps it for its streaming
+    /// and many other readers (`world_focus_position_q`, a leaf with
+    /// hundreds of callers): `packed`, 16 bytes (four f32 lanes whose high
+    /// words, taken as i16, are also a coarse part) and `scale`, four f32.
+    /// The position is lane i: `f32(lane i) + i16(word 6 + i % 2) * scale[i]`.
+    pub focus: Option<Focus>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1452,6 +1463,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
         rip_relative: &[7],
     }),
+    focus: Some(Focus { packed: 0xA02_CF70, scale: 0x615_9C90 }),
     render_phases: Some(RenderPhases {
         // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
         // [rcx+8]`); a third and a jump follow.
