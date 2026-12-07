@@ -26,7 +26,7 @@ export WINEARCH=win64
 if [ "${LARP_GPU:-amd}" = nvidia ] && [ "${LARP_STOCK_VKD3D:-0}" != 1 ]; then
     VKD3D_DIR="${VKD3D_DIR:-$(ls -d "$LARP_TOOLS"/vkd3d-proton/*-larp/x64 2>/dev/null | tail -1 || true)}"
 fi
-VKD3D_DIR="${VKD3D_DIR:-$(ls -d "$LARP_TOOLS"/vkd3d-proton/*/x64 2>/dev/null | grep -v -- -larp/ | tail -1 || true)}"
+VKD3D_DIR="${VKD3D_DIR:-$(ls -d "$LARP_TOOLS"/vkd3d-proton/*/x64 2>/dev/null | grep -v -- -larp | tail -1 || true)}"
 DXVK_DIR="${DXVK_DIR:-$(ls -d "$LARP_TOOLS"/dxvk-*/x64 2>/dev/null | tail -1 || true)}"
 
 # Tracy 0.14.1 (the protocol larp-tracy's client crate speaks).
