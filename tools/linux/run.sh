@@ -61,6 +61,8 @@ export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n,b;${WINEDLLOVERRIDES:-}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 # Ray tracing off by default on both cards (neither has usable RT); LARP_HOST_RT=1 to allow it.
 export LARP_HOST_RT="${LARP_HOST_RT:-0}"
+# Neither card has DXR: upstream stops on such a GPU unless this is set (host RT stays off, its work dropped).
+export LARP_ALLOW_NO_RT="${LARP_ALLOW_NO_RT:-1}"
 export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}" DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
 case "$LARP_GPU" in
     nvidia) # The 1080 Ti is kept for VFIO: tools/linux/nvidia.sh up binds it; its device files are root:nvgpu 0660,
