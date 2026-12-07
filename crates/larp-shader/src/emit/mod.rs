@@ -590,9 +590,19 @@ fn emit_forms(
     };
     if exchanges && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() && lane_pairs_everywhere() {
         let paired = lane_pairs(c, native, p);
+        if std::env::var_os("LARP_LANE_PAIRS_WHY").is_some() {
+            let why = match &paired {
+                Ok((_, Some(64))) => "lane pairs still need 64 lanes".to_string(),
+                Ok(_) => "taken as lane pairs".to_string(),
+                Err(e) => format!("lane pairs refused: {e}"),
+            };
+            eprintln!("LANE-PAIRS {:016x}: {why}", by_hash::hash(c));
+        }
         if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
             return paired.map(|(shader, _)| shader);
         }
+    } else if std::env::var_os("LARP_LANE_PAIRS_WHY").is_some() && native.stage == HwStage::Cs && native.wave64 {
+        eprintln!("LANE-PAIRS {:016x}: not tried (exchanges {exchanges}, host wave32 {})", by_hash::hash(c), host_uses_wave32());
     }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every

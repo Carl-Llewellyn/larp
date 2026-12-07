@@ -432,19 +432,23 @@ impl Shader {
     /// threads each carry console lanes `n` and `n + 32` ([`super::bitcode`]'s lane pairs): it
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
-    /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// several console waves gets one dword of group memory (beside the program's own, if it
+    /// has some), from which its host waves take their console wave's number behind a group
+    /// barrier of `mode` in the entry block.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
         };
-        let counter = if group > 64 {
+        let counter = if group <= 64 {
+            None
+        } else if self.lds_dwords == 0 && self.lds.is_none() {
             self.lds_dwords = 1;
             Some((self.lds(), 0, mode))
         } else {
-            None
+            let arr = self.m.array(1, self.t.i32);
+            Some((self.m.global("lane_waves", arr, 3), 0, mode))
         };
         self.m.pair_lanes(counter)?;
         self.threads = Some([group / 2, 1, 1]);
