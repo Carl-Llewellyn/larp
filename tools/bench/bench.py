@@ -55,7 +55,75 @@ def db():
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
+    cols = {r[1] for r in c.execute("PRAGMA table_info(runs)")}
+    for col in ("cpu_governor", "amd_profile"):
+        if col not in cols:
+            c.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
     return c
+
+
+# makwa's display is 1920x1080: no run may render, upscale or present above it (user rule). A run whose
+# log shows an upscale, output or swap chain over 1920x1080, or a draw target wider than 1920, is invalid.
+MAX_W, MAX_H = 1920, 1080
+OUTPUT_SIZES = [
+    re.compile(r"max_upscale=(\d+)x(\d+)"),
+    re.compile(r"\bupscale=(\d+)x(\d+)"),
+    re.compile(r"swap chain: .*?width=(\d+) height=(\d+)"),
+]
+DRAW_TARGETS = re.compile(r"\btargets \[([^\]]*)\]")
+
+
+def over_1080p(line):
+    """What in a log line goes over 1920x1080, or None."""
+    for rx in OUTPUT_SIZES:
+        for m in rx.finditer(line):
+            w, h = int(m.group(1)), int(m.group(2))
+            if w > MAX_W or h > MAX_H:
+                return f"{m.group(0)}"
+    if m := DRAW_TARGETS.search(line):
+        for t in re.finditer(r"(\d+)x(\d+)( f\d+)?", m.group(1)):
+            if int(t.group(1)) > MAX_W:
+                return f"draw target {t.group(0)}"
+    if m := re.search(r"more than one plane.*?over=\[([^\]]*)\]", line):
+        for t in re.finditer(r"\((\d+), (\d+)\)", m.group(1)):
+            if int(t.group(1)) > MAX_W or int(t.group(2)) > MAX_H:
+                return f"ui plane {t.group(1)}x{t.group(2)}"
+    return None
+
+
+# The title's legacy UI plane at 4K (RGBA8; builds before the legacy-UI-at-output change): recorded as
+# diag-ui4k, the run goes on. Anything else over 1080p ends the run as invalid.
+UI4K = {"draw target 3840x2160 f28", "ui plane 3840x2160"}
+
+
+def sudo_write(path, value):
+    subprocess.run(["sudo", "-n", "tee", str(path)], input=value, text=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, check=False, timeout=10)
+
+
+def cpu_policies():
+    return sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*/scaling_governor"))
+
+
+def amd_profile_file():
+    for d in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
+        try:
+            if (d / "vendor").read_text().strip() == "0x1002" and (d / "pp_power_profile_mode").exists():
+                return d / "pp_power_profile_mode"
+        except OSError:
+            pass
+    return None
+
+
+def amd_profiles(path):
+    """(index by name, the active profile's index) from pp_power_profile_mode."""
+    names, active = {}, None
+    for line in path.read_text().splitlines():
+        if m := re.match(r"\s*(\d+)\s+([A-Z0-9_]+)\s*(\*?)", line):
+            names[m.group(2)] = m.group(1)
+            if m.group(3):
+                active = m.group(1)
+    return names, active
 
 
 def winpath(p):
@@ -155,6 +223,9 @@ class Watch:
         self.state = {}
         self.goal_since = None
         self.last_press = 0.0
+        self.over = None
+        self.ui4k = False
+        self.tuned = []
 
     def mark(self, phase, detail=""):
         t = time.time() - self.t0
@@ -169,6 +240,31 @@ class Watch:
         t = time.time() - self.t0
         self.c.execute("""INSERT INTO errors VALUES(?,?,?,?,?,1,?) ON CONFLICT(run_id,key)
                           DO UPDATE SET count=count+1,last_t=excluded.last_t""", (self.run, key, level, t, t, text[:2000]))
+
+    def tune(self):
+        """For the run: CPU governor performance; on AMD runs, amdgpu's 3D_FULL_SCREEN power profile.
+        What was set is put back by untune()."""
+        old = {p: p.read_text().strip() for p in cpu_policies()}
+        for p in old:
+            sudo_write(p, "performance")
+        self.tuned += [(p, v) for p, v in old.items()]
+        gov = ",".join(sorted({p.read_text().strip() for p in old})) or "?"
+        prof = None
+        if self.p["gpu"] == "amd" and (f := amd_profile_file()):
+            names, active = amd_profiles(f)
+            if "3D_FULL_SCREEN" in names:
+                sudo_write(f, names["3D_FULL_SCREEN"])
+                if active is not None:
+                    self.tuned.append((f, active))
+            names, active = amd_profiles(f)
+            prof = next((n for n, i in names.items() if i == active), "?")
+        self.c.execute("UPDATE runs SET cpu_governor=?,amd_profile=? WHERE id=?", (gov, prof, self.run))
+        self.mark("tuned", f"cpu governor {gov}; amd power profile {prof or 'untouched (NVIDIA run)'}")
+
+    def untune(self):
+        for path, value in reversed(self.tuned):
+            sudo_write(path, value)
+        self.tuned = []
 
     def start(self):
         env = dict(os.environ)
@@ -207,6 +303,14 @@ class Watch:
     def scan_log(self, data):
         for line in data.splitlines():
             line = ANSI.sub("", line)
+            if self.over is None and (what := over_1080p(line)):
+                if what in UI4K:
+                    if not self.ui4k:
+                        self.ui4k = True
+                        self.mark("diag_ui4k", what)
+                else:
+                    self.over = what
+                    self.mark("over_1080p", what)
             if line.startswith("mapped at"):
                 self.mark("mapped", line.split(None, 2)[2])
             elif " WARN " in line or ":warn:" in line or line.startswith("warn:"):
@@ -352,6 +456,13 @@ class Watch:
                 self.nv_slow = getattr(self, "nv_slow", 0) + 1
 
     def go(self):
+        try:
+            self.tune()
+            return self.watch()
+        finally:
+            self.untune()
+
+    def watch(self):
         self.start()
         reason = None
         while reason is None:
@@ -361,7 +472,7 @@ class Watch:
             self.card_clocks()
             self.drive()
             self.write_status()
-            reason = self.done_reason()
+            reason = "over-1080p" if self.over else self.done_reason()
         if getattr(self, "nv_slow", 0) > getattr(self, "nv_busy", 0) / 4:
             self.c.execute("INSERT INTO notes VALUES(?,?,?)", (self.run, time.time() - self.t0,
                            f"NOT A MEASUREMENT: the NVIDIA card ran under 1000 MHz in {self.nv_slow} of "
@@ -376,6 +487,12 @@ class Watch:
                   else "crashed" if not stopped_by_us else "failed")
         if self.kind == "preload" and reason == "exited" and code == 0:
             status, reason = "ok", "preloaded"
+        if self.ui4k and not self.over:
+            reason = f"diag-ui4k; {reason}"
+        if self.over:
+            status, reason = "invalid", "over-1080p"
+            self.c.execute("INSERT INTO notes VALUES(?,?,?)", (self.run, time.time() - self.t0,
+                           f"INVALID: rendered or presented above 1920x1080 ({self.over})"))
         if status == "crashed" and self.x_display_event():
             # Wine ends the process on an X error from the display going away (a monitor asleep
             # or switched off: RandR asked about an output that is gone). Not the title's crash:
