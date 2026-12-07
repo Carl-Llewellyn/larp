@@ -26,6 +26,38 @@ LARP_LOG=debug tools/linux/run.sh --profile diag
 `run.sh --help` lists every option. Any `LARP_*` variable in the environment is passed through.
 The variables are documented in the source; `grep -rn LARP_ crates`.
 
+## Caches, preload and the bench
+
+Three caches stand between a title shader and a draw, each keyed so that a stale entry is never served:
+
+| cache | where | keyed by | invalidated by |
+|---|---|---|---|
+| translated shaders | `work/cache/shaders` | container + translator sources and switches + per-program rules | any larp-shader source edit or translator switch |
+| pipeline blobs | `work/cache/pipelines/blobs-<host>/`, named by output DXIL + state | vkd3d-proton build id, its shader interface key, the driver's cache UUID | a new vkd3d-proton build (see the pin below), `VKD3D_CONFIG` flags that change the interface key, a driver or Mesa update |
+| driver caches | `work/cache/driver-nvidia` (34 GB, never cleaned), `work/cache/driver-amd` (Mesa) | SPIR-V | driver / Mesa updates |
+
+The pipeline list `work/cache/pipelines/created-pipelines.bin` holds every pipeline the title created in
+earlier runs (83,501 for the merged tree: 60,620 at the menu, 22,870 at world load); a run queues all
+of them at the start. `drawn-pipelines.txt` holds the ~1,200 that draws actually asked for.
+
+- **`LARP_HOLD_DRAWN_ONLY=1`**: the title is held at its menu (and at its render phases) only until the
+  compute pipelines and the previously drawn graphics ones are made; the rest are made beside the title,
+  and a draw that needs one puts it at the front of the queue. On a new cache the start takes minutes
+  instead of the whole list (~1.5 h on the 1080 Ti). Ignored by preload runs.
+- **The beacon's `pipelines.held`** says whether larp holds the title; the bench's `enter_game` driver
+  presses Start 10 s after it turns `false`, even with pipelines still queued.
+- **`bench.py enqueue preload --gpu nvidia|amd`** (`LARP_PRELOAD=1`): makes every listed pipeline, writes
+  the blobs and exits (status `ok`, reason `preloaded`). `tools/bench/preload-all.sh` queues it for the
+  1080 Ti and then the AMD card (which waits while RDR2 runs). Run it after a translator change, a
+  vkd3d-proton change, or an NVIDIA driver / Mesa update; later runs then only load blobs (1080 Ti, warm:
+  83,501 pipelines in 122 s).
+- **vkd3d-proton debug builds share the base build's blobs** when configured with
+  `-Dcache_build_id=<base build id>` (our fork, `meson_options.txt`): the blob header's build id is pinned,
+  the shader interface key is still checked. The base id is in the log line `pipeline blobs: this host's
+  entries ... build=<id>`. Use it only for builds whose shader code generation is the base build's
+  (trace / breadcrumbs / stats logging); **never** for `-Denable_descriptor_qa=true` builds or any build
+  that changes dxil-spirv or the shader paths, and reconfigure it when the base build changes.
+
 ## Profiling
 
 | tool | how | what it shows |
