@@ -579,6 +579,21 @@ fn emit_forms(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    // With `LARP_LANE_PAIRS=1` ([`lane_pairs_everywhere`]): any console wave64 compute program
+    // on a host of 32-lane waves whose default form has its two host waves meet or exchange
+    // through group memory is taken first as [`lane_pairs`], two console lanes to a host
+    // thread, where that form translates: no meetings and no exchange.
+    let exchanges = match &original {
+        Ok((h, wave)) => *wave == Some(64) || h.lds_meetings[0] > 0,
+        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
+        Err(_) => false,
+    };
+    if exchanges && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() && lane_pairs_everywhere() {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| shader);
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -948,6 +963,14 @@ fn corner_index_mask() -> u32 {
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads).
+/// Whether every console wave64 compute program that would have its two host waves meet or
+/// exchange through group memory on a 32-lane host is tried as [`lane_pairs`] first
+/// (`LARP_LANE_PAIRS=1`; part of the shader cache's key).
+pub fn lane_pairs_everywhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LANE_PAIRS").is_some_and(|v| v == "1"))
+}
+
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =

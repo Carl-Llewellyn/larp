@@ -775,6 +775,9 @@ mod timing {
     #[ignore]
     fn translate_timing() {
         let Some(dir) = std::env::var_os("LARP_CORPUS") else { return };
+        if let Some(w) = std::env::var("LARP_HOST_WAVE").ok().and_then(|w| w.parse().ok()) {
+            crate::emit::set_host_max_wave(w);
+        }
         let out = std::env::var_os("LARP_CORPUS_OUT").map(std::path::PathBuf::from);
         let mut times = Vec::new();
         let (mut ok, mut failed) = (0u32, 0u32);
