@@ -196,6 +196,14 @@ class Watch:
             f.seek(self.log_pos)
             data = f.read()
             self.log_pos = f.tell()
+        # One transaction per pass: a crash dump of 100k+ error lines took 15 min as autocommits.
+        self.c.execute("BEGIN")
+        try:
+            self.scan_log(data)
+        finally:
+            self.c.execute("COMMIT")
+
+    def scan_log(self, data):
         for line in data.splitlines():
             line = ANSI.sub("", line)
             if line.startswith("mapped at"):
@@ -315,8 +323,11 @@ class Watch:
             return
         self.nv_last = time.time()
         q = "pstate,clocks.gr,clocks.mem,utilization.gpu,power.draw,clocks_throttle_reasons.active"
-        r = subprocess.run(["sudo", "-n", "nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True)
+        try:
+            r = subprocess.run(["sudo", "-n", "nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            return
         if r.returncode != 0:
             return
         f = [v.strip() for v in r.stdout.strip().split(",")]
