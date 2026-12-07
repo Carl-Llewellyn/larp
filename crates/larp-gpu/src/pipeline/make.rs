@@ -1792,8 +1792,9 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4), and with which a GTX 1080 Ti
+/// loses its device in game. Skipped automatically on AMD and NVIDIA GPUs unless
+/// `LARP_AMD_GLASS_PREPASS=1`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
@@ -1814,9 +1815,11 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    // NVIDIA too: on a GTX 1080 Ti (Wine, vkd3d-proton) the device is lost within a minute
+    // in game with it, and not without it
+    static HOST: OnceLock<bool> = OnceLock::new();
+    let skip = *HOST.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd() || h.is_nvidia_by_name_or_vendor()));
+    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -1824,7 +1827,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("named in LARP_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some("breakable-glass prepass: AMD compiler crash, NVIDIA device loss (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
 }
