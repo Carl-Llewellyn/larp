@@ -1172,6 +1172,7 @@ impl AudioMixUnlock {
         code[2..].copy_from_slice(&rel.to_le_bytes());
         Some(code)
     }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Focus {
