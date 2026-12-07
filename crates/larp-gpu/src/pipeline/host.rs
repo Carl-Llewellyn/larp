@@ -675,17 +675,22 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // Where the driver keeps the static samplers (`super::samplers`).
+        let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
+            places.extend(super::samplers::places(&host.device, &translated.host.static_samplers));
             bound.push(stage_bindings(shader, translated, visibility, quad, &mut params, &mut ranges, &mut samplers)?);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
+        // Only names the cached blobs from here on.
+        root_blob.extend(places);
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1165,13 +1170,15 @@ impl HostPipeline {
         } else {
             (None, None)
         };
-        let (cs_root, cs_blob) = match root_signature(&host.device, &params, &samplers, true) {
+        let (cs_root, mut cs_blob) = match root_signature(&host.device, &params, &samplers, true) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "mesh emulation: compute root signature refused");
                 return None;
             }
         };
+        // Only names the cached blob (where the driver keeps the static samplers, `super::samplers`).
+        cs_blob.extend(super::samplers::places(&host.device, &ms_t.host.static_samplers));
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
@@ -1238,13 +1245,17 @@ impl HostPipeline {
         }
         let draw_srv_param = params.len() as u32;
         params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX));
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, false) {
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, false) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "mesh emulation: draw root signature refused");
                 return None;
             }
         };
+        // Only names the cached blob (`super::samplers`).
+        if let Some(t) = ps_t {
+            root_blob.extend(super::samplers::places(&host.device, &t.host.static_samplers));
+        }
         let depth_bounds = g.depth_bounds && host.depth_bounds();
         let ps_code = ps_t.map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
             pShaderBytecode: t.host.dxil.as_ptr().cast(),
