@@ -1977,7 +1977,10 @@ fn vkd3d_reports_faults() -> Option<String> {
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            larp_shader::emit::set_host_nvidia(host.is_discrete_nvidia());
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None

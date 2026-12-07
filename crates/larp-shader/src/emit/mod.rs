@@ -958,12 +958,27 @@ fn corner_index_mask() -> u32 {
     }
 }
 
+/// Whether the host is a discrete NVIDIA GPU ([`set_host_nvidia`]).
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called once the host device is made: whether it is a discrete NVIDIA GPU.
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether `v_movrels_b32` reads lower as the linear compare-and-select chain instead of the
-/// binary select tree (`LARP_MOVRELS_CHAIN=1`; part of the shader cache's key): NVIDIA's
-/// compiler under vkd3d-proton faults in `vkCreateComputePipelines` on some programs' trees.
+/// binary select tree: on NVIDIA hosts, whose compiler under vkd3d-proton faults in
+/// `vkCreateComputePipelines` on some programs' trees (an access violation in winevulkan's
+/// Unix call; the process ends with exit 3). `LARP_MOVRELS_CHAIN=1` or `0` decides on any
+/// host. Part of the shader cache's key.
 pub fn movrels_chain() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MOVRELS_CHAIN").is_some_and(|v| v == "1"))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_MOVRELS_CHAIN").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether every console wave64 compute program that would have its two host waves meet or
