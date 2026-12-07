@@ -94,3 +94,23 @@ patch, and it drives the display. The GTX 1080 Ti (Pascal, 11 GB, headless) is t
 free for driver experiments. Resizable BAR is on for the 5700 XT (8 GB BAR; BIOS: Boot → Above 4G Decoding, ASUS X99-A/USB 3.1 BIOS 4101). Neither has usable ray tracing or mesh shaders: larp's RT is off
 (`LARP_HOST_RT=0`) and it falls back from mesh shaders. Use the Series S profile or a lower stream budget if 8 GB
 is tight. Reasons: `docs/research/refs-pass1.md`.
+
+The 5700 XT sits in the x8 slot (PCIe 3.0 x8; its internal switch reports x16), and the 1080 Ti is in x16. The
+display is 1920x1080, and nothing may target above it: `resolution = 1080p`, and the bench marks any run over
+1080p invalid. `upscaler = off` with `scaling_mode = 1/1` renders natively.
+
+### What makes the GTX 1080 Ti run (Pascal lacks mesh shaders, barycentrics, ray query, fast fp16 and ReBAR)
+
+| Gap | larp's answer | Switch | Commit |
+|---|---|---|---|
+| Card bound to VFIO, headless | `nvidia.sh` moves it to the NVIDIA driver; `run.sh --gpu nvidia` renders on it with PRIME render offload (the AMD card displays); only the game gets group `nvgpu` | `--gpu nvidia` | d939cee, f2dbcf8 |
+| No mesh shaders (the title has 6,685) | Each mesh stage runs as a compute pass into a per-group output buffer, then a generated vertex program unpacks it. Indirect mesh dispatches go through a prep pass that writes the arguments and a slot map. | `LARP_MESH_EMULATION=1/0` | 1542c9b |
+| No fragment barycentrics | Pixel programs read `LARPBARY`/`LARPV1_`/`LARPV2_` written by the unpack program, or by a generated geometry stage for title vertex shaders (~1,175 pipelines vkd3d used to refuse) | `LARP_EMULATE_BARYCENTRICS=1/0` (part of the shader cache key) | 1542c9b, f086195 |
+| Slow fp16; partial 64-lane waves on 32-lane warps | An f16 wave sum over a partial wave is summed in f32 and rounded once. Wave64 code is lowered to wave32 using the v_movrels chain form, because the tree form crashed NVIDIA's compiler. | | 1542c9b, 53771c4 |
+| No ReBAR (256 MB BAR) | vkd3d-proton reports no GPU upload heap, so list scratch (per-draw constants and tables) would sit in PC memory and be read over PCIe. Our vkd3d-proton 3.2 branch `larp-small-bar` (`tools-src/vkd3d-proton-src`) backs GPU upload heaps with the 256 MB BAR heap. `env.sh` selects that build for nvidia only, and `run.sh` sets `VKD3D_CONFIG=small_bar_gpu_upload`. | `LARP_SMALL_BAR_UPLOAD=0` (stock placement), `LARP_STOCK_VKD3D=1` (stock build) | 62e0d8e |
+| No Vulkan ray query | The 65 RT programs are refused and their dispatches dropped. The title's structure builds still go to the console library. | `LARP_HOST_RT=0` (default) | |
+| DXVK reports vendor 0x1002 under Wine | NVIDIA is detected by device name | | 78b916e, fddc7cb |
+
+Known issue (2026-12): on the merged tree, default settings intermittently lose the device (Xid 13 TEX LAYOUT).
+`bvh_quality = low` or `rt_dynamic_shadows = off` avoids it. Builds of the same commit made in a worktree crash
+far more often than `bin-diag`; that build difference is the current lead.
