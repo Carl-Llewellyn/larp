@@ -83,6 +83,9 @@ case "$LARP_GPU" in
             # hardware's own vertex order, which the translator assumes. LARP_SYSTEM_MESA=1 for the system's.
             icd="$LARP_TOOLS/mesa-larp/share/vulkan/icd.d/radeon_icd.x86_64.json"
             [ "${LARP_SYSTEM_MESA:-0}" != 1 ] && [ -f "$icd" ] && export VK_DRIVER_FILES="$icd"
+            # With radv-cu-mode.patch (VIctory-Linux a12fbb6): compute that syncs storage at a workgroup barrier
+            # runs in CU mode, so the face network reads no stale values (slack jaws). The driver cache must match.
+            export RADV_VICTORY_CU_MODE="${RADV_VICTORY_CU_MODE:-1}"
             ;;   # RDNA1 has no RT hardware; radv_emulate_rt=true would emulate it (slow)
     *) echo "--gpu nvidia|amd" >&2; exit 1 ;;
 esac
