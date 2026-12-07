@@ -14617,12 +14617,11 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`), and not an NVIDIA card
+    /// that DXVK's DXGI reports with AMD's vendor id under Wine.
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).is_some_and(|d| d.VendorId == 0x1002)
+            && !self.is_nvidia_by_name_or_vendor()
     }
 
     /// Whether the host GPU is NVIDIA's by its vendor id or its name: under Wine, DXVK's DXGI
