@@ -19,13 +19,14 @@ switches. A run's state comes from larp's beacon (the title's own functions: in-
 creation, frame posts; apps/larp/src/beacon.rs), never from frame rates. Numbers are only ever recorded with
 the phase they were taken in.
 """
-import argparse, hashlib, json, os, re, signal, sqlite3, subprocess, sys, time
+import argparse, hashlib, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2]
 ROOT = SRC.parent
 WORK = Path(os.environ.get("LARP_WORK", ROOT / "work"))
 BENCH = WORK / "bench"
+MIN_FREE_GB = 20  # under this much free disk the daemon starts no job
 DB = BENCH / "bench.db"
 STATUS = BENCH / "status.json"
 RUN_SH = SRC / "tools/linux/run.sh"
@@ -427,6 +428,14 @@ def cmd_daemon(a):
             STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True,
                                           "paused": pause.read_text().strip()}))
             time.sleep(5)
+            continue
+        free_gb = shutil.disk_usage(WORK).free / 2**30
+        if free_gb < MIN_FREE_GB:
+            # A run writes ~0.1-1 GB of log plus caches; a full disk ends the daemon mid-run
+            # (sqlite disk I/O error) and the run with it.
+            STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True,
+                                          "waiting": f"disk: {free_gb:.1f} GB free, under {MIN_FREE_GB}"}))
+            time.sleep(30)
             continue
         j = c.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
         if j and not session_up():
