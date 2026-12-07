@@ -1247,7 +1247,9 @@ static ESSENTIAL: AtomicU64 = AtomicU64::new(0);
 fn hold_drawn_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("LARP_HOLD_DRAWN_ONLY").is_some_and(|v| v == "1");
+        // A preload makes the whole list and leaves when the hold ends: it waits for every one.
+        let asked = std::env::var_os("LARP_HOLD_DRAWN_ONLY").is_some_and(|v| v == "1")
+            && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         let listed = asked && !super::created::drawn().is_empty();
         if asked {
             tracing::info!(on = listed, "pipelines: the holds wait only for computes and pipelines drawn before (LARP_HOLD_DRAWN_ONLY)");
@@ -1362,7 +1364,7 @@ fn progress() {
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
+                        "pipelines: the ones the hold waits for are made, the title gets its input"
                     );
                     if waiting != 0 {
                         tracing::info!(left = waiting, "pipelines: the rest are made beside the title (LARP_HOLD_DRAWN_ONLY)");

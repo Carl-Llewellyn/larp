@@ -374,6 +374,8 @@ class Watch:
         code = self.proc.returncode
         status = ("ok" if reason.startswith("reached") else "stopped" if reason == "stopped by request"
                   else "crashed" if not stopped_by_us else "failed")
+        if self.kind == "preload" and reason == "exited" and code == 0:
+            status, reason = "ok", "preloaded"
         if status == "crashed" and self.x_display_event():
             # Wine ends the process on an X error from the display going away (a monitor asleep
             # or switched off: RandR asked about an output that is gone). Not the title's crash:
@@ -399,6 +401,8 @@ def log(msg):
 
 KINDS = {
     "warm": {"until": "pipelines_done", "timeout": 2400},
+    # LARP_PRELOAD=1: larp makes every listed pipeline, writes the blobs and exits by itself (no input, no world).
+    "preload": {"timeout": 150000, "env": {"LARP_PRELOAD": "1"}},
     "smoke": {"until": "front", "timeout": 600},
     "explore": {"until": "in_area", "timeout": 3600},
     "enter": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600},
@@ -409,7 +413,9 @@ KINDS = {
 def cmd_enqueue(a):
     c = db()
     p = dict(KINDS[a.kind])
-    p.update({"gpu": a.gpu, "profile": a.profile or p.get("profile", "release"), "env": dict(e.split("=", 1) for e in a.env), "args": a.args})
+    env = dict(p.get("env", {}))
+    env.update(dict(e.split("=", 1) for e in a.env))
+    p.update({"gpu": a.gpu, "profile": a.profile or p.get("profile", "release"), "env": env, "args": a.args})
     if a.timeout:
         p["timeout"] = a.timeout
     if a.front_wait:
