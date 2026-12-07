@@ -1978,7 +1978,12 @@ pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => {
-            larp_shader::emit::set_host_nvidia(host.is_discrete_nvidia());
+            larp_shader::emit::set_host_nvidia(host.is_nvidia_by_name_or_vendor());
+            tracing::info!(
+                nvidia = host.is_nvidia_by_name_or_vendor(),
+                movrels_chain = larp_shader::emit::movrels_chain(),
+                "host device: translator forms for this host"
+            );
             Some(host)
         }
         Err(e) => {
@@ -14618,6 +14623,16 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// Whether the host GPU is NVIDIA's by its vendor id or its name: under Wine, DXVK's DXGI
+    /// reports an NVIDIA card with AMD's vendor id (0x1002) unless told otherwise, while the
+    /// description keeps the card's name.
+    pub(crate) fn is_nvidia_by_name_or_vendor(&self) -> bool {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).is_some_and(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            d.VendorId == 0x10de || String::from_utf16_lossy(&d.Description[..end]).to_ascii_uppercase().contains("NVIDIA")
+        })
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
