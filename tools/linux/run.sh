@@ -76,6 +76,8 @@ export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}" DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn
 case "$LARP_GPU" in
     nvidia) # The 1080 Ti boots on nvidia (tools/linux/nvidia.sh up if it was unloaded); its device files are root:nvgpu 0660,
             # so the game (only) runs with that group, not the desktop.
+            # After a boot the driver makes /dev/nvidia0 only on first use (nvidia-modprobe); make it if the module is loaded.
+            if [ ! -e /dev/nvidia0 ] && [ -d /sys/module/nvidia ]; then sudo -n nvidia-modprobe -c 0 -u >/dev/null 2>&1 || sudo -n nvidia-smi -L >/dev/null 2>&1; fi
             if [ ! -e /dev/nvidia0 ]; then echo "1080 Ti not bound to nvidia: tools/linux/nvidia.sh up" >&2; exit 1; fi
             if ! id -nG | tr " " "\n" | grep -qx nvgpu && [ -z "${LARP_NVGPU_REEXEC:-}" ]; then
                 exec sudo -n -E -u "$USER" -g nvgpu -- env PATH="$PATH" LARP_NVGPU_REEXEC=1 "$0" "${orig_args[@]}"

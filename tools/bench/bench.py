@@ -285,8 +285,8 @@ class Watch:
         env["LARP_CAPTURE"] = winpath(self.cap)
         env["LARP_CAPTURE_FRAME_ONLY"] = "1"
         if env.get("LARP_ROUTE") != "watch":
-            self.go = BENCH / f"go-{self.run}"
-            env["LARP_ROUTE_GO"] = winpath(self.go)
+            self.go_file = BENCH / f"go-{self.run}"
+            env["LARP_ROUTE_GO"] = winpath(self.go_file)
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
@@ -472,8 +472,8 @@ class Watch:
                 self.shot("in_control")
                 self.mark("in_control", f"the game says so: control bits {gate.get('bits')} for {gate.get('for')} s; focus {pos}")
                 self.control_since = now
-                if getattr(self, "go", None):
-                    self.go.touch()
+                if getattr(self, "go_file", None):
+                    self.go_file.touch()
                     self.mark("route_go", "the route may begin")
             elif not gate.get("ok") and now - getattr(self, "skip_at", 0) >= 10:
                 self.skip_at = now
@@ -500,8 +500,8 @@ class Watch:
                 if moved >= max(0.5, 3 * drift):
                     self.mark("in_control", f"moved {moved:.2f} m with the stick vs {drift:.2f} m without; focus {pos} (try {tries})")
                     self.control_since = now
-                    if getattr(self, "go", None):
-                        self.go.touch()
+                    if getattr(self, "go_file", None):
+                        self.go_file.touch()
                         self.mark("route_go", "the route may begin")
                 else:
                     self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, now - self.t0, "probe",
@@ -579,7 +579,7 @@ class Watch:
                 except subprocess.TimeoutExpired:
                     pass
         # Wine leaves its server; the title's process is ours to end if it outlived run.sh.
-        subprocess.run(["pkill", "-f", r"bin-[a-z]+/larp\.exe"], check=False)
+        subprocess.run(["pkill", "-f", r"bin-[^/ ]+/larp\.exe"], check=False)
 
     def x_display_event(self):
         try:
@@ -620,6 +620,18 @@ class Watch:
         try:
             self.tune()
             return self.watch()
+        except Exception as e:
+            # Never leave the game running behind an error: the next job would run beside it.
+            if getattr(self, "proc", None) is not None and self.proc.poll() is None:
+                try:
+                    self.mark("stopping", f"bench error: {e!r}")
+                    self.stop()
+                except Exception:
+                    pass
+            if getattr(self, "run", None) is not None:
+                self.c.execute("UPDATE runs SET status='error', ended=?, end_reason=? WHERE id=? AND ended IS NULL",
+                               (time.time(), f"bench error: {e!r}"[:200], self.run))
+            raise
         finally:
             self.untune()
 
