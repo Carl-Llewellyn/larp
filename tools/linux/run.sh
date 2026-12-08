@@ -92,7 +92,8 @@ case "$LARP_GPU" in
     amd)    export VKD3D_FILTER_DEVICE_NAME="RX 5700" DXVK_FILTER_DEVICE_NAME="RX 5700"
             # Our RADV (tools-src/mesa-larp, patch beside its source): fragment barycentrics on RDNA1 in the
             # hardware's own vertex order, which the translator assumes. LARP_SYSTEM_MESA=1 for the system's.
-            icd="$LARP_TOOLS/mesa-larp/share/vulkan/icd.d/radeon_icd.x86_64.json"
+            # LARP_MESA_ICD: another of our RADV builds (e.g. mesa-larp-mesh: native mesh shaders on RDNA1).
+            icd="${LARP_MESA_ICD:-$LARP_TOOLS/mesa-larp/share/vulkan/icd.d/radeon_icd.x86_64.json}"
             [ "${LARP_SYSTEM_MESA:-0}" != 1 ] && [ -f "$icd" ] && export VK_DRIVER_FILES="$icd"
             # With radv-cu-mode.patch (VIctory-Linux a12fbb6): compute that syncs storage at a workgroup barrier
             # runs in CU mode, so the face network reads no stale values (slack jaws). The driver cache must match.
