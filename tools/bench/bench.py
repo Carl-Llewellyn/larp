@@ -276,7 +276,8 @@ class Watch:
         env.update(self.p.get("env", {}))
         env["LARP_BEACON"] = winpath(self.beacon)
         env["LARP_INPUT_CONTROL"] = winpath(self.control)
-        if env.get("LARP_ROUTE"):
+        env.setdefault("LARP_ROUTE", "watch")  # the control gate in the beacon, on every run
+        if env.get("LARP_ROUTE") != "watch":
             self.go = BENCH / f"go-{self.run}"
             env["LARP_ROUTE_GO"] = winpath(self.go)
             # Frames on demand (a file named `now`): proof of where the route put the player.
@@ -452,6 +453,24 @@ class Watch:
         if not b or b.get("phase") != "in_game" or not b.get("focus"):
             return
         now, pos = time.time(), b["focus"]
+        gate = (b.get("route") or {}).get("control")
+        if gate is not None and PHASE_ORDER.index(self.max_phase) < PHASE_ORDER.index("in_control"):
+            # The game's own state (route.rs's control gate): player control on, playing, the gameplay
+            # camera, faded in, no loading screen, no switch, for 5 s. Until then hold A (skips cutscenes).
+            if gate.get("ok") and gate.get("for", 0) >= 5:
+                self.mark("in_control", f"the game says so: control bits {gate.get('bits')} for {gate.get('for')} s; focus {pos}")
+                self.control_since = now
+                if getattr(self, "go", None):
+                    self.go.touch()
+                    self.mark("route_go", "the route may begin")
+            elif not gate.get("ok") and now - getattr(self, "skip_at", 0) >= 10:
+                self.skip_at = now
+                self.send("press A 3000")
+                if gate.get("bits") != getattr(self, "gate_bits", None):
+                    self.gate_bits = gate.get("bits")
+                    self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, now - self.t0, "probe",
+                                   f"not controllable yet: control bits {gate.get('bits')} of 63; holding A"))
+            return
         if self.max_phase != "in_control" and PHASE_ORDER.index(self.max_phase) < PHASE_ORDER.index("in_control"):
             pr = getattr(self, "probe", None)
             if pr is None:  # skip whatever plays (hold A 3 s), then wait 4 s and probe
