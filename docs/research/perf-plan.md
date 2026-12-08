@@ -59,3 +59,18 @@ So meshemu's condition holds for nearly all programs. Plan, in two steps, each m
    program as lane `p` (index outputs only) then as lane `v` (vertex outputs only). One step per mesh dispatch;
    repeats vertex math per corner, so measure against step 1.
 Check first: each program writes only vertex `t` / primitive `t` from thread `t` (store addresses).
+
+## Progress (2026-12-08, later)
+
+- **Repeatable runs**: `LARP_ROUTE=spots` + the control gate (game natives: gameplay camera, faded in, no loading
+  screen, no switch, 5 s; verified by frames per gate change). Bench holds A until then (skips cutscenes).
+  Busy spots chosen from surveys (runs 179/181/182, frames in work/bench/cap-*): work/bench/spots-busy.txt
+  (street, towers, overpass, underpass downtown). Each: 20 s settle, 40 s hold (measured), 10 s fixed walk.
+- **GPU split (5700 XT, run of 2026-12-07 with LARP_CARD_TIMES)**: graphics queue 80 ms/frame; emulated mesh
+  expansion compute 31 ms (39%) in ~3,900 dispatches/frame averaging 8 us (overhead-bound: each did COMMON
+  transitions = ALL_COMMANDS drains in vkd3d-proton); other draws 33 ms; compute 9 ms.
+- **`LARP_MESH_RING=1`** (branch perf/mesh-ring): per-list output slices, enhanced global barriers compute->vertex
+  only. A/B jobs 194-197.
+- CPU (1080 Ti run, perf): title-main ~83% busy incl. ~20% larp audio decode; vkd3d_queue 30% in clock_gettime
+  (NVIDIA spin); NVIDIA loader thread recompiles pipelines created "with blob" (150 s for 32k). GPU-bound overall.
+- Tools: tools/bench/cpuprof.py (perf by function: game via IDA list, larp via PDB), cardtimes.py, survey.py.
