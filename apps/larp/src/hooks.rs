@@ -103,6 +103,69 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What `LARP_RT_FALLBACK` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RtFallbackAsked {
+    /// The title as it is (unset, `0`, `off`).
+    Off,
+    /// The top-level structure reads as absent (`1`, `on`).
+    Tlas,
+    /// That, and no BVH builds, rehydrations or copies (`no-bvh`).
+    NoBvh,
+}
+
+/// `LARP_RT_FALLBACK`, as [`larp_core::switch::word_in`] reads it.
+pub(crate) fn rt_fallback_asked(value: Option<&std::ffi::OsStr>) -> RtFallbackAsked {
+    match larp_core::switch::word_in("LARP_RT_FALLBACK", value, &["0", "off", "1", "on", "no-bvh"]) {
+        Some("1" | "on") => RtFallbackAsked::Tlas,
+        Some("no-bvh") => RtFallbackAsked::NoBvh,
+        _ => RtFallbackAsked::Off,
+    }
+}
+
+/// The title's own lighting without ray tracing, when `LARP_RT_FALLBACK`
+/// asks for it (`larp_game::hooks::RtFallback`): every ask whether the
+/// top-level structure is there is answered no, and with `no-bvh` the
+/// title's BVH builds, rehydrations and copies are skipped too. All the
+/// sites are compared first; one that differs leaves the title as it is.
+/// Call before the title runs.
+pub fn rt_fallback(blake3_hex: &str, base: usize) {
+    let asked = rt_fallback_asked(std::env::var_os("LARP_RT_FALLBACK").as_deref());
+    if asked == RtFallbackAsked::Off {
+        return;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_fallback) else {
+        tracing::warn!("LARP_RT_FALLBACK: no sites for this build; the title keeps its ray-traced lighting");
+        return;
+    };
+    let mut patches = vec![f.tlas_absent];
+    if asked == RtFallbackAsked::NoBvh {
+        patches.extend_from_slice(f.bvh_work);
+    }
+    // SAFETY: the image is mapped at `base`; each site's bytes are read.
+    let found = |p: &larp_game::hooks::BytePatch| unsafe { std::slice::from_raw_parts((base + p.rva) as *const u8, p.old.len()) };
+    if let Some(p) = patches.iter().find(|p| found(p) != p.old || p.new.len() != p.old.len()) {
+        tracing::warn!(
+            "LARP_RT_FALLBACK: title+{:#x} is {:02x?}, not the code the table names; the title keeps its ray-traced lighting",
+            p.rva,
+            found(p)
+        );
+        return;
+    }
+    for p in &patches {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, the bytes compared above, the same length; no title code
+        // runs yet.
+        if let Err(e) = unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+            panic!("LARP_RT_FALLBACK: title+{:#x} not patched after it was compared: {e}", p.rva);
+        }
+    }
+    tracing::info!(
+        "LARP_RT_FALLBACK: the title's lighting without ray tracing{}",
+        if asked == RtFallbackAsked::NoBvh { ", and no BVH builds, rehydrations or copies" } else { "" }
+    );
+}
+
 /// Detours the title's spatial audio endpoint initializer
 /// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
 /// default endpoint and fall back to a working spatial render endpoint.
@@ -2881,6 +2944,37 @@ pub fn speech(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::map_upscaler_mode;
+
+    #[test]
+    fn rt_fallback_reads_its_words() {
+        use super::{RtFallbackAsked as A, rt_fallback_asked as asked};
+        use std::ffi::OsStr;
+        assert_eq!(asked(None), A::Off);
+        for v in ["", "0", "off", " OFF ", "bogus"] {
+            assert_eq!(asked(Some(OsStr::new(v))), A::Off, "{v:?}");
+        }
+        for v in ["1", "on", "On "] {
+            assert_eq!(asked(Some(OsStr::new(v))), A::Tlas, "{v:?}");
+        }
+        assert_eq!(asked(Some(OsStr::new("NO-BVH"))), A::NoBvh);
+    }
+
+    #[test]
+    fn rt_fallback_sites_are_whole_and_change_only_what_they_say() {
+        let f = larp_game::hooks::hooks(super::RETAIL_BUILD).and_then(|h| h.rt_fallback).expect("the build's entry");
+        // `xor eax, eax; ret` over the entry; the rest of the bytes as they were.
+        assert_eq!(&f.tlas_absent.new[..3], &[0x31, 0xC0, 0xC3]);
+        assert_eq!(f.tlas_absent.new.len(), f.tlas_absent.old.len());
+        assert_eq!(f.tlas_absent.new[3..], f.tlas_absent.old[3..]);
+        assert_eq!(f.bvh_work.len(), 6);
+        for p in f.bvh_work {
+            assert_eq!(p.new.len(), p.old.len(), "title+{:#x}", p.rva);
+            // Only the `test` (0x85) becomes `xor` (0x31), with the same registers and jump.
+            let changed: Vec<usize> = (0..p.old.len()).filter(|&i| p.old[i] != p.new[i]).collect();
+            assert_eq!(changed.len(), 1, "title+{:#x}", p.rva);
+            assert_eq!((p.old[changed[0]], p.new[changed[0]]), (0x85, 0x31), "title+{:#x}", p.rva);
+        }
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
