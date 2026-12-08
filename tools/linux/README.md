@@ -114,3 +114,16 @@ display is 1920x1080, and nothing may target above it: `resolution = 1080p`, and
 Known issue (2026-12): on the merged tree, default settings intermittently lose the device (Xid 13 TEX LAYOUT).
 `bvh_quality = low` or `rt_dynamic_shadows = off` avoids it. Builds of the same commit made in a worktree crash
 far more often than `bin-diag`; that build difference is the current lead.
+Bench 2026-12-07: the main build reached in_game in every 1080 Ti run (runs 142-152, 161-162); only the worktree
+build crashed (145, 147). Not root-caused.
+
+**On any 1080 Ti crash (Xid 13 TEX LAYOUT, DEVICE_HUNG), check these first.** cicicitroen/pascal-gtx10
+(`refs/cicicitroen__pascal-gtx10`, `larp/crates/larp-gpu/src/meshemu.rs` `PASCAL_HANGS`) traced the same Xid 13 on a
+GTX 1080 to two compute programs, hit at fixed story points (prison cutscene ~70 s in, robbery ~13 min in), and
+saw nothing missing without them over 25 minutes:
+
+    LARP_LEAVE_OUT=0452fc2d2e2fc4c3,fc5e66f8f873d3bb
+
+Our pipeline hashes are the same scheme (both run in our logs). Keep their neighbour `9146291b38ea9ce1`: without it
+the characters' bodies are not drawn. If leaving them out stops the crash, find what they read with a wrong-dimension
+descriptor (TEX LAYOUT) rather than shipping the skip.
