@@ -888,7 +888,7 @@ impl Driver {
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
             Phase::WaitPlayer => {
-                if player()?.valid() {
+                if bench::go_given() && player()?.valid() {
                     tracing::info!(
                         route = self.route.name(),
                         "bench route: the player is in the world; setup starts in {} s",
@@ -1585,6 +1585,24 @@ mod bench {
                 Route::Spots => "spots",
             }
         }
+    }
+
+    /// Whether the route may begin: always, or once the file `LARP_ROUTE_GO` names exists
+    /// (a watcher creates it when the player is known to be in control: past the prologue).
+    pub fn go_given() -> bool {
+        static GO: OnceLock<Option<String>> = OnceLock::new();
+        static GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if GIVEN.load(Ordering::Relaxed) {
+            return true;
+        }
+        let given = GO
+            .get_or_init(|| std::env::var("LARP_ROUTE_GO").ok().filter(|v| !v.trim().is_empty()))
+            .as_ref()
+            .is_none_or(|path| std::path::Path::new(path).exists());
+        if given {
+            GIVEN.store(true, Ordering::Relaxed);
+        }
+        given
     }
 
     /// The route asked for with `LARP_ROUTE`, if a known one.
