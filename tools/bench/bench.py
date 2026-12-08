@@ -45,8 +45,12 @@ CREATE TABLE IF NOT EXISTS errors(run_id INTEGER, key TEXT, level TEXT, first_t 
 CREATE TABLE IF NOT EXISTS artifacts(run_id INTEGER, kind TEXT, path TEXT, t REAL);
 CREATE TABLE IF NOT EXISTS notes(run_id INTEGER, t REAL, text TEXT);
 """
-PHASE_ORDER = ["launched", "mapped", "starting", "front", "pipelines_done", "building", "in_game", "in_area"]
+PHASE_ORDER = ["launched", "mapped", "starting", "front", "pipelines_done", "building", "in_game", "in_control", "in_area"]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def dist(a, b):
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
 
 
 def db():
@@ -368,8 +372,52 @@ class Watch:
                 return f"reached {goal}"
         return None
 
+    def send(self, *steps):
+        with open(self.control, "a") as f:
+            for st in steps:
+                f.write(st + "\n")
+
+    def control_step(self):
+        """In game: hold A to skip the prologue, then prove the player is controllable (the left stick, the
+        pad's D, moves the focus well beyond its drift without input) and mark `in_control`. After that,
+        with `turn`, walk right/stop every 3 s (the 1080 Ti's Xid 13 came on turning)."""
+        b = self.state
+        if not b or b.get("phase") != "in_game" or not b.get("focus"):
+            return
+        now, pos = time.time(), b["focus"]
+        if self.max_phase != "in_control" and PHASE_ORDER.index(self.max_phase) < PHASE_ORDER.index("in_control"):
+            pr = getattr(self, "probe", None)
+            if pr is None:  # skip whatever plays (hold A 3 s), then wait 4 s and probe
+                self.send("press A 3000")
+                self.probe = {"step": "skip", "t": now}
+            elif pr["step"] == "skip" and now - pr["t"] >= 7:
+                pr.update(step="idle", t=now, p0=pos)
+            elif pr["step"] == "idle" and now - pr["t"] >= 2:
+                pr.update(step="move", t=now, drift=dist(pos, pr["p0"]), p1=pos)
+                self.send("stick l 1 0")
+            elif pr["step"] == "move" and now - pr["t"] >= 2:
+                self.send("stick l 0 0")
+                moved, drift = dist(pos, pr["p1"]), pr["drift"]
+                tries = pr.get("tries", 0) + 1
+                if moved >= max(0.5, 3 * drift):
+                    self.mark("in_control", f"moved {moved:.2f} m with the stick vs {drift:.2f} m without; focus {pos} (try {tries})")
+                    self.control_since = now
+                else:
+                    self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, now - self.t0, "probe",
+                                   f"not controllable yet: moved {moved:.2f} m vs drift {drift:.2f} m (try {tries})"))
+                    self.probe = {"step": "skip", "t": now - 7 if tries % 3 else now, "tries": tries}
+                    if tries % 3 == 0:
+                        self.send("press A 3000")
+            return
+        if self.p.get("turn"):
+            step = int(now // 3) % 2
+            if step != getattr(self, "turn_step", None):
+                self.turn_step = step
+                self.send(["stick l 1 0", "stick l 0 0"][step])
+
     def drive(self):
         """Input the run's kind asks for, decided from the beacon's state only."""
+        self.control_step()
         if self.p.get("drive") != "enter_game" or not self.state:
             return
         b = self.state
@@ -523,6 +571,7 @@ KINDS = {
     "smoke": {"until": "front", "timeout": 600},
     "explore": {"until": "in_area", "timeout": 3600},
     "enter": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600},
+    "control": {"until": "in_control", "hold": 300, "drive": "enter_game", "timeout": 3600},
     "drops": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600, "profile": "diag"},  # stays up for driving it by hand/keys; ends at timeout
 }
 
@@ -539,6 +588,8 @@ def cmd_enqueue(a):
         p["front_wait"] = a.front_wait
     if a.hold is not None:
         p["hold"] = a.hold
+    if a.turn:
+        p["turn"] = True
     for _ in range(a.count):
         jid = c.execute("INSERT INTO jobs(kind,params,status,created) VALUES(?,?,?,?)",
                         (a.kind, json.dumps(p), "queued", time.time())).lastrowid
@@ -677,6 +728,7 @@ def main():
     e.add_argument("--profile"); e.add_argument("--timeout", type=int)
     e.add_argument("--front-wait", type=int, help="press A after this many seconds in the front end even while pipelines are made"); e.add_argument("--count", type=int, default=1)
     e.add_argument("--hold", type=int, help="seconds to stay at the goal phase (default per kind)")
+    e.add_argument("--turn", action="store_true", help="once controllable, walk right (pad D) and stop, every 3 s")
     e.add_argument("--env", action="append", default=[], help="NAME=VALUE for the run"); e.add_argument("args", nargs="*")
     sp.add_parser("daemon"); sp.add_parser("status")
     r = sp.add_parser("runs"); r.add_argument("-n", type=int, default=20)
