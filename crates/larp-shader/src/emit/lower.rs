@@ -2469,6 +2469,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// See [`with_mesh_index_only`].
     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_vertex_indexed`].
+    static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the mesh vertex mode's program ([`with_mesh_vertex`]) drawn indexed
+/// ([`super::translate_mesh_vertex_indexed`]): `SV_VertexID` names the group in the chunk and
+/// its vertex (`group * max_vertices + vertex`, the index buffer the compute step wrote), so
+/// each vertex is computed once, not once per corner.
+pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
+    let was = MESH_VS_INDEXED.replace(true);
+    let r = f();
+    MESH_VS_INDEXED.set(was);
+    r
 }
 
 /// Runs `f` with an emulated mesh program lowered as the vertex program of its draw
@@ -6868,32 +6881,45 @@ impl<'a> Lower<'a> {
         let undef = self.s.m.undef(i32t);
         let (k0, k8) = (self.s.m.i32(0), self.s.m.i8(0));
         let vid = self.s.op(e, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k0, k8, undef]);
-        let k3 = self.s.m.i32(3);
-        let tri = self.s.m.bin(e, Bin::UDiv, vid, k3);
-        let corner = self.s.m.bin(e, Bin::URem, vid, k3);
-        let mp = self.s.m.i32(max_primitives);
-        let local_group = self.s.m.bin(e, Bin::UDiv, tri, mp);
-        let prim = self.s.m.bin(e, Bin::URem, tri, mp);
         let gb = self.s.m.i32(group_bytes);
-        let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
-        let k2 = self.s.m.i32(2);
-        let prim_byte = self.s.m.bin(e, Bin::Shl, prim, k2);
-        let idx_off = self.s.m.bin(e, Bin::Add, group_base, prim_byte);
-        let (mask1, align4) = (self.s.m.i8(1), self.s.m.i32(4));
-        let word = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[buf, idx_off, undef, mask1, align4]);
-        let word = self.s.m.extract(e, word, 0);
-        let word = self.s.m.cast(e, Cast::Bitcast, word, i32t);
-        let culled = self.s.m.cmp(e, pred::SLT, word, k0);
-        let k10 = self.s.m.i32(10);
-        let shift = self.s.m.bin(e, Bin::Mul, corner, k10);
-        let v = self.s.m.bin(e, Bin::LShr, word, shift);
-        let k3ff = self.s.m.i32(0x3FF);
-        let v = self.s.m.bin(e, Bin::And, v, k3ff);
-        let mv = self.s.m.i32(max_vertices);
-        let inside = self.s.m.cmp(e, pred::IULT, v, mv);
-        let last = self.s.m.i32(max_vertices - 1);
-        let v = self.s.m.select(e, inside, v, last);
-        self.flat = Some(v);
+        let align4 = self.s.m.i32(4);
+        let (local_group, prim, corner, culled, group_base) = if MESH_VS_INDEXED.get() {
+            // indexed: the vertex itself; no primitive or corner (the plan has no output that
+            // needs them), and culled primitives are degenerate in the index buffer
+            let mv = self.s.m.i32(max_vertices);
+            let local_group = self.s.m.bin(e, Bin::UDiv, vid, mv);
+            let v = self.s.m.bin(e, Bin::URem, vid, mv);
+            self.flat = Some(v);
+            let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
+            (local_group, k0, k0, self.s.m.bool(false), group_base)
+        } else {
+            let k3 = self.s.m.i32(3);
+            let tri = self.s.m.bin(e, Bin::UDiv, vid, k3);
+            let corner = self.s.m.bin(e, Bin::URem, vid, k3);
+            let mp = self.s.m.i32(max_primitives);
+            let local_group = self.s.m.bin(e, Bin::UDiv, tri, mp);
+            let prim = self.s.m.bin(e, Bin::URem, tri, mp);
+            let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
+            let k2 = self.s.m.i32(2);
+            let prim_byte = self.s.m.bin(e, Bin::Shl, prim, k2);
+            let idx_off = self.s.m.bin(e, Bin::Add, group_base, prim_byte);
+            let mask1 = self.s.m.i8(1);
+            let word = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[buf, idx_off, undef, mask1, align4]);
+            let word = self.s.m.extract(e, word, 0);
+            let word = self.s.m.cast(e, Cast::Bitcast, word, i32t);
+            let culled = self.s.m.cmp(e, pred::SLT, word, k0);
+            let k10 = self.s.m.i32(10);
+            let shift = self.s.m.bin(e, Bin::Mul, corner, k10);
+            let v = self.s.m.bin(e, Bin::LShr, word, shift);
+            let k3ff = self.s.m.i32(0x3FF);
+            let v = self.s.m.bin(e, Bin::And, v, k3ff);
+            let mv = self.s.m.i32(max_vertices);
+            let inside = self.s.m.cmp(e, pred::IULT, v, mv);
+            let last = self.s.m.i32(max_vertices - 1);
+            let v = self.s.m.select(e, inside, v, last);
+            self.flat = Some(v);
+            (local_group, prim, corner, culled, group_base)
+        };
         let ps = self.s.m.i32(prim_stride_bytes);
         let p_rel = self.s.m.bin(e, Bin::Mul, prim, ps);
         let po = self.s.m.i32(prim_offset_bytes);
@@ -6979,7 +7005,7 @@ impl<'a> Lower<'a> {
     /// that read them; the position NaN when the primitive is culled (the rasterizer drops it).
     fn store_vs_outputs(&mut self, converted: &[(u32, V)]) {
         let c = self.cur;
-        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let f32t = self.s.t.f32;
         let k0 = self.s.m.i32(0);
         let vs = self.vs.as_ref().expect("vertex mode");
         let culled = vs.culled.expect("vertex mode init");
@@ -7024,7 +7050,48 @@ impl<'a> Lower<'a> {
         let addr = self.s.m.bin(c, Bin::Add, group_base, byte_off);
         let culled = self.s.m.i32(0x8000_0000);
         self.emu_store(addr, &[culled]);
+        if MESH_INDEX_ONLY.get() {
+            // the index buffer: the triangle degenerate (its group's vertex 0 three times)
+            let first = self.mesh_ib_first_vertex();
+            self.mesh_ib_store(flat, [first; 3]);
+        }
         self.end_guarded(at, &[]);
+    }
+
+    /// The mesh vertex mode's index buffer: the vertex number of the lane's group's vertex 0
+    /// (`group in the dispatch * max_vertices`), what the indexed vertex program's
+    /// `SV_VertexID` decodes ([`with_mesh_vertex_indexed`]).
+    fn mesh_ib_first_vertex(&mut self) -> V {
+        let local_group = self.mesh_emu_vals().local_group;
+        let mv = self.mesh_emu.as_ref().expect("mesh emu").max_vertices;
+        let mv = self.s.m.i32(mv);
+        self.s.m.bin(self.cur, Bin::Mul, local_group, mv)
+    }
+
+    /// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
+    /// `prim` of the lane's group, three 32-bit indices at `(group * max_primitives + prim) * 12`.
+    fn mesh_ib_store(&mut self, prim: V, indices: [V; 3]) {
+        let local_group = self.mesh_emu_vals().local_group;
+        let mp = self.mesh_emu.as_ref().expect("mesh emu").max_primitives;
+        let c = self.cur;
+        let mp = self.s.m.i32(mp);
+        let tri = self.s.m.bin(c, Bin::Mul, local_group, mp);
+        let tri = self.s.m.bin(c, Bin::Add, tri, prim);
+        let k12 = self.s.m.i32(12);
+        let addr = self.s.m.bin(c, Bin::Mul, tri, k12);
+        let ib = self.s.emu_uav1_handle();
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(0b111);
+        let align4 = self.s.m.i32(4);
+        let void = self.s.t.void;
+        self.s.op(
+            self.cur,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[ib, addr, undef, indices[0], indices[1], indices[2], undef, mask, align4],
+        );
     }
 
     /// Emulated mesh: `rawBufferStore` of up to four dwords at byte `addr` of the output UAV.
@@ -7109,6 +7176,7 @@ impl<'a> Lower<'a> {
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         let n = self.s.m.i32(written);
         let mut packed = z;
+        let mut corners = [z; 3];
         for k in 0..3u32 {
             let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(super::corner_index_mask()));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
@@ -7117,6 +7185,7 @@ impl<'a> Lower<'a> {
             culled = self.s.m.bin(c, Bin::Or, culled, past);
             let placed = self.s.m.bin(c, Bin::Shl, i, shift);
             packed = self.s.m.bin(c, Bin::Or, packed, placed);
+            corners[k as usize] = i;
         }
         let cull_word = self.s.m.i32(0x8000_0000);
         let word = self.s.m.select(c, culled, cull_word, packed);
@@ -7124,6 +7193,17 @@ impl<'a> Lower<'a> {
         let byte_off = self.s.m.bin(c, Bin::Shl, flat, k2);
         let addr = self.s.m.bin(c, Bin::Add, group_base, byte_off);
         self.emu_store(addr, &[word]);
+        if MESH_INDEX_ONLY.get() {
+            // the index buffer: the triangle's vertex numbers, or degenerate when culled
+            let first = self.mesh_ib_first_vertex();
+            let c = self.cur;
+            let mut tri = [first; 3];
+            for (t, i) in tri.iter_mut().zip(corners) {
+                let v = self.s.m.bin(c, Bin::Add, first, i);
+                *t = self.s.m.select(c, culled, first, v);
+            }
+            self.mesh_ib_store(flat, tri);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }

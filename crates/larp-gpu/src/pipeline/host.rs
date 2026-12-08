@@ -626,6 +626,11 @@ pub(crate) struct MeshEmuPipe {
     /// vertex program (the mesh program) reads as the compute step does.
     pub(crate) draw_base_param: Option<u32>,
     pub(crate) draw_map_param: Option<u32>,
+    /// Mesh vertex mode: `cs`'s root parameter of the index buffer (`u1`), which its compute
+    /// step writes; and whether the draw reads it (drawn indexed, the vertex program run once
+    /// a vertex) or draws every corner.
+    pub(crate) ib_param: Option<u32>,
+    pub(crate) indexed: bool,
 }
 
 /// Whether mesh pipelines are drawn by emulation (`crate::mesh_emu`): on hosts without mesh
@@ -1434,6 +1439,8 @@ impl HostPipeline {
                 draw_srv_param,
                 draw_base_param: None,
                 draw_map_param: None,
+                ib_param: None,
+                indexed: false,
             })),
         })
     }
@@ -1459,7 +1466,16 @@ impl HostPipeline {
             Some(ps) => Some(ps.translated()?),
             None => None,
         };
-        let vs_t = match ms.mesh_vertex_translated(io_t, ps_t.map(|t| &t.host.dxil[..])) {
+        let ps_dxil = ps_t.map(|t| &t.host.dxil[..]);
+        let indexed_t = if crate::perf_flags::mesh_fast_indexed() {
+            ms.mesh_vertex_translated(io_t, ps_dxil, true)
+                .inspect_err(|e| tracing::debug!(error = %e, ?shaders, "mesh vertex mode: not indexed, every corner drawn"))
+                .ok()
+        } else {
+            None
+        };
+        let indexed = indexed_t.is_some();
+        let vs_t = match indexed_t.map_or_else(|| ms.mesh_vertex_translated(io_t, ps_dxil, false), Ok) {
             Ok(t) => Arc::new(t),
             Err(e) => {
                 tracing::debug!(error = %e, ?shaders, "mesh vertex mode: not for this pipeline, the plain emulation draws it");
@@ -1476,6 +1492,9 @@ impl HostPipeline {
         stage.io = true;
         let uav_param = params.len() as u32;
         params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, D3D12_SHADER_VISIBILITY_ALL));
+        // the index buffer the compute step writes (every mesh vertex mode compute step does)
+        let ib_param = params.len() as u32;
+        params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL));
         let group_root = |params: &mut Vec<D3D12_ROOT_PARAMETER1>, visibility, map_register| {
             let base = params.len() as u32;
             params.push(D3D12_ROOT_PARAMETER1 {
@@ -1645,6 +1664,8 @@ impl HostPipeline {
                 draw_srv_param,
                 draw_base_param,
                 draw_map_param,
+                ib_param: Some(ib_param),
+                indexed,
             })),
         })
     }

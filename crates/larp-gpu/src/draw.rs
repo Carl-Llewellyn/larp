@@ -5138,6 +5138,9 @@ impl State {
             if let Some(param) = e.map_param {
                 list.list.SetComputeRootShaderResourceView(param, b.slot_map_gpu);
             }
+            if let Some(param) = e.ib_param {
+                list.list.SetComputeRootUnorderedAccessView(param, b.ib_gpu);
+            }
         }
         true
     }
@@ -5167,6 +5170,13 @@ impl State {
                 list.list.SetGraphicsRootShaderResourceView(param, b.slot_map_gpu);
             }
             list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if e.indexed {
+                list.list.IASetIndexBuffer(Some(&b.ib_view()));
+            }
+        }
+        if e.indexed {
+            // the title's index buffer is bound again at its next indexed draw
+            self.input_index = None;
         }
         self.targets_used(list);
         true
@@ -5190,7 +5200,11 @@ impl State {
             return true;
         }
         let Some(b) = crate::mesh_emu::buffers() else { return false };
-        let cap = b.group_cap(e.emu.group_bytes());
+        let cap = if e.ib_param.is_some() {
+            b.indexed_group_cap(e.emu.group_bytes(), e.emu.max_primitives)
+        } else {
+            b.group_cap(e.emu.group_bytes())
+        };
         if cap == 0 {
             once!("mesh emulation: a group's slice is larger than the output buffer, dropped");
             return false;
@@ -5213,8 +5227,14 @@ impl State {
             b.before_draw(list);
             let drew = self.emulated_draw(list, p, e, b, base);
             if drew {
-                // SAFETY: an open list with the draw step bound.
-                unsafe { list.list.DrawInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0) };
+                // SAFETY: an open list with the draw step bound (and the index buffer, indexed).
+                unsafe {
+                    if e.indexed {
+                        list.list.DrawIndexedInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0, 0);
+                    } else {
+                        list.list.DrawInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0);
+                    }
+                }
             }
             b.after_draw(list);
             if !drew {
@@ -5246,8 +5266,13 @@ impl State {
             why("no mesh emulation buffers");
             return false;
         };
-        let cap = b.group_cap(e.emu.group_bytes());
-        let (Some(dispatch), Some(draw)) = (host_signature(2, 12), host_signature(0, 16)) else {
+        let cap = if e.ib_param.is_some() {
+            b.indexed_group_cap(e.emu.group_bytes(), e.emu.max_primitives)
+        } else {
+            b.group_cap(e.emu.group_bytes())
+        };
+        let draw_signature = if e.indexed { host_signature(1, 20) } else { host_signature(0, 16) };
+        let (Some(dispatch), Some(draw)) = (host_signature(2, 12), draw_signature) else {
             why("no host signature (mesh emulation)");
             return false;
         };
@@ -5289,7 +5314,8 @@ impl State {
             ran = self.emulated_draw(list, p, e, b, base);
             if ran {
                 // SAFETY: an open list with the draw step bound; our arguments.
-                unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, crate::mesh_emu::DRAW_ARGS_AT, None, 0) };
+                let at = if e.indexed { crate::mesh_emu::DRAW_INDEXED_ARGS_AT } else { crate::mesh_emu::DRAW_ARGS_AT };
+                unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, at, None, 0) };
             }
             b.after_draw(list);
         } else {

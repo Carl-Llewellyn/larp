@@ -30,8 +30,10 @@ use crate::hostmem::Pool;
 /// Words of the slot map: one per host group (the cap is 65,535 groups).
 const SLOT_MAP_BYTES: u64 = 65_536 * 4;
 /// Host dispatch arguments at byte 0, draw arguments at byte 16.
-const ARGS_BYTES: u64 = 32;
+const ARGS_BYTES: u64 = 64;
 pub(crate) const DRAW_ARGS_AT: u64 = 16;
+/// The indexed draw's arguments (the mesh vertex mode drawn indexed), after the draw's.
+pub(crate) const DRAW_INDEXED_ARGS_AT: u64 = 32;
 
 /// Structured word buffers: `D3DCompile` may be vkd3d-shader's, which lacks the
 /// byte-address methods and embedded root signatures (`crate::indirect`).
@@ -81,6 +83,11 @@ void main() {
     out_args[5] = 1;
     out_args[6] = 0;
     out_args[7] = 0;
+    out_args[8] = total * max_primitives * 3;
+    out_args[9] = 1;
+    out_args[10] = 0;
+    out_args[11] = 0;
+    out_args[12] = 0;
 }
 "#;
 
@@ -92,6 +99,11 @@ pub(crate) struct Buffers {
     pub(crate) slot_map_gpu: u64,
     pub(crate) args: ID3D12Resource,
     pub(crate) args_gpu: u64,
+    /// The mesh vertex mode's index buffer (`u1` of its compute step, then the indexed draw's),
+    /// made only with `LARP_MESH_FAST=1`.
+    pub(crate) ib: Option<ID3D12Resource>,
+    pub(crate) ib_gpu: u64,
+    pub(crate) ib_bytes: u64,
     prep_root: ID3D12RootSignature,
     prep_pso: ID3D12PipelineState,
 }
@@ -142,8 +154,38 @@ fn make() -> Option<Buffers> {
     // SAFETY: live buffers.
     let (output_gpu, slot_map_gpu, args_gpu) =
         unsafe { (output.GetGPUVirtualAddress(), slot_map.GetGPUVirtualAddress(), args.GetGPUVirtualAddress()) };
-    tracing::info!(output_mb = output_bytes >> 20, "mesh emulation: buffers made");
-    Some(Buffers { output, output_gpu, output_bytes, slot_map, slot_map_gpu, args, args_gpu, prep_root, prep_pso })
+    let ib_bytes = if crate::perf_flags::mesh_fast() {
+        std::env::var("LARP_MESH_IB_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| (1..=1024).contains(mb))
+            .unwrap_or(64)
+            << 20
+    } else {
+        0
+    };
+    let ib = (ib_bytes > 0).then(|| h.uav_buffer(Pool::Bind, ib_bytes)).flatten();
+    if let Some(ib) = &ib {
+        crate::host::name(ib, || format!("mesh vertex mode index buffer {ib_bytes:#x}"));
+    }
+    // SAFETY: a live buffer.
+    let ib_gpu = ib.as_ref().map_or(0, |b| unsafe { b.GetGPUVirtualAddress() });
+    let ib_bytes = if ib.is_some() { ib_bytes } else { 0 };
+    tracing::info!(output_mb = output_bytes >> 20, index_mb = ib_bytes >> 20, "mesh emulation: buffers made");
+    Some(Buffers {
+        output,
+        output_gpu,
+        output_bytes,
+        slot_map,
+        slot_map_gpu,
+        args,
+        args_gpu,
+        ib,
+        ib_gpu,
+        ib_bytes,
+        prep_root,
+        prep_pso,
+    })
 }
 
 fn prep(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
@@ -203,27 +245,70 @@ impl Buffers {
         (self.output_bytes / u64::from(group_bytes.max(4))).min(65_535) as u32
     }
 
+    /// [`Self::group_cap`] for the mesh vertex mode, whose index buffer holds `max_primitives`
+    /// triangles of three 32-bit indices a group too: 0 without one.
+    pub(crate) fn indexed_group_cap(&self, group_bytes: u32, max_primitives: u32) -> u32 {
+        let ib = (self.ib_bytes / (u64::from(max_primitives.max(1)) * 12)).min(65_535) as u32;
+        self.group_cap(group_bytes).min(ib)
+    }
+
+    /// The index buffer's view for the indexed draw.
+    pub(crate) fn ib_view(&self) -> D3D12_INDEX_BUFFER_VIEW {
+        D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: self.ib_gpu,
+            SizeInBytes: u32::try_from(self.ib_bytes).unwrap_or(u32::MAX),
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        }
+    }
+
     /// Before the compute step: the output out of the common state.
     pub(crate) fn before_compute(&self, list: &HostList) {
         let b = transition(&self.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        // SAFETY: an open list; our buffer.
-        unsafe { list.list.ResourceBarrier(&[b]) };
+        // SAFETY: an open list; our buffers.
+        unsafe {
+            match &self.ib {
+                Some(ib) => list.list.ResourceBarrier(&[
+                    b,
+                    transition(ib, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]),
+                None => list.list.ResourceBarrier(&[b]),
+            }
+        };
         list.keep(&self.output);
         list.keep(&self.slot_map);
+        if let Some(ib) = &self.ib {
+            list.keep(ib);
+        }
     }
 
     /// Between the steps: what the compute step wrote, readable by the vertex program.
     pub(crate) fn before_draw(&self, list: &HostList) {
         let b = transition(&self.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        // SAFETY: an open list; our buffer.
-        unsafe { list.list.ResourceBarrier(&[b]) };
+        // SAFETY: an open list; our buffers.
+        unsafe {
+            match &self.ib {
+                Some(ib) => list.list.ResourceBarrier(&[
+                    b,
+                    transition(ib, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
+                ]),
+                None => list.list.ResourceBarrier(&[b]),
+            }
+        };
     }
 
     /// After the draw: the output back in the common state.
     pub(crate) fn after_draw(&self, list: &HostList) {
         let b = transition(&self.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        // SAFETY: an open list; our buffer.
-        unsafe { list.list.ResourceBarrier(&[b]) };
+        // SAFETY: an open list; our buffers.
+        unsafe {
+            match &self.ib {
+                Some(ib) => list.list.ResourceBarrier(&[
+                    b,
+                    transition(ib, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COMMON),
+                ]),
+                None => list.list.ResourceBarrier(&[b]),
+            }
+        };
     }
 
     /// The indirect prep pass over `max` records `stride` bytes apart at `records` (a word

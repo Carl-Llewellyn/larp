@@ -404,6 +404,29 @@ pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderE
 pub fn translate_mesh_vertex(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
     let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
     let shader = lower::with_mesh_emulation(|| lower::with_mesh_vertex(plan, || translate(container)))?;
+    same_mesh_layout(shader, emu)
+}
+
+/// [`translate_mesh_vertex`] drawn indexed: `SV_VertexID` is `group * max_vertices + vertex`
+/// (the index buffer [`translate_mesh_index_only`]'s compute step writes at `u1` in
+/// `mesh_emu::MESH_EMU_SPACE`), so each vertex runs once and the hardware reuses it across the
+/// triangles that share it. Refused where an output the pixel program reads is per primitive or
+/// per corner (barycentric weights): those need the corner, which only the plain vertex mode has.
+pub fn translate_mesh_vertex_indexed(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
+    if plan.iter().any(|o| {
+        matches!(o.src, mesh_emu::OutputSource::Prim { .. } | mesh_emu::OutputSource::Weights | mesh_emu::OutputSource::Corner { .. })
+    }) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode, indexed: an output per primitive or corner" });
+    }
+    let shader = lower::with_mesh_vertex_indexed(|| {
+        lower::with_mesh_emulation(|| lower::with_mesh_vertex(plan, || translate(container)))
+    })?;
+    same_mesh_layout(shader, emu)
+}
+
+/// `shader` if its mesh layout is `emu`'s (the compute step's): the same program, the same layout.
+fn same_mesh_layout(shader: HostShader, emu: &MeshEmu) -> Result<HostShader, ShaderError> {
     // the same program, so the same layout as the compute step's
     match &shader.mesh_emu {
         Some(m) if m.max_vertices == emu.max_vertices && m.max_primitives == emu.max_primitives

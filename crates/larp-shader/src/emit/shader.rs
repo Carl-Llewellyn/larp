@@ -331,6 +331,8 @@ pub(crate) struct Shader {
     /// Why the translation is refused ([`Self::vertex_lanes`]).
     pub refused: Option<&'static str>,
     emu_uav: Option<V>,
+    /// The mesh vertex mode's index buffer, a raw UAV (`u1` in [`MESH_EMU_SPACE`]).
+    emu_uav1: Option<V>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -427,6 +429,7 @@ impl Shader {
             vertex_lanes: false,
             refused: None,
             emu_uav: None,
+            emu_uav1: None,
             flags: 0,
             ordered_views: false,
             threads: None,
@@ -706,6 +709,17 @@ impl Shader {
         h
     }
 
+    /// The mesh vertex mode's index buffer, a raw UAV (`u1` in [`MESH_EMU_SPACE`]).
+    pub fn emu_uav1_handle(&mut self) -> V {
+        if let Some(h) = self.emu_uav1 {
+            return h;
+        }
+        let h = self.emu_handle_at(1, 1);
+        self.flags |= flags::RAW_BUFFERS;
+        self.emu_uav1 = Some(h);
+        h
+    }
+
     /// The mesh emulation raw UAV (`u0` in [`MESH_EMU_SPACE`]).
     pub fn emu_uav_handle(&mut self) -> V {
         if let Some(h) = self.emu_uav {
@@ -926,6 +940,7 @@ impl Shader {
             || self.emu_srv.is_some()
             || self.emu_srv1.is_some()
             || self.emu_uav.is_some()
+            || self.emu_uav1.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1069,7 +1084,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || self.emu_uav.is_some() {
+            if !self.root_uavs.is_empty() || self.emu_uav.is_some() || self.emu_uav1.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1119,6 +1134,23 @@ impl Shader {
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding { kind: 7, space: MESH_EMU_SPACE, register: 0, dxil_kind: 11 });
+                }
+                if self.emu_uav1.is_some() {
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, MESH_EMU_SPACE)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 7, space: MESH_EMU_SPACE, register: 1, dxil_kind: 11 });
                 }
                 uavs = Some(self.m.md_node(list));
             }

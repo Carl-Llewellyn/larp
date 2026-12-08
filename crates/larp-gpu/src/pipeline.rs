@@ -371,9 +371,14 @@ impl Shader {
     /// The mesh program as the vertex program of its emulated draw for the pixel program
     /// `ps_dxil` (`larp_shader::emit::translate_mesh_vertex`), laid out as `io`, its index-only
     /// compute step. Made per pipeline (it depends on what the pixel program reads).
-    pub(crate) fn mesh_vertex_translated(&self, io: &Translated, ps_dxil: Option<&[u8]>) -> Result<Translated, String> {
+    pub(crate) fn mesh_vertex_translated(&self, io: &Translated, ps_dxil: Option<&[u8]>, indexed: bool) -> Result<Translated, String> {
         let emu = io.host.mesh_emu.as_ref().ok_or("no layout")?;
-        let host = larp_shader::emit::translate_mesh_vertex(&self.container, emu, ps_dxil).map_err(|e| e.to_string())?;
+        let host = if indexed {
+            larp_shader::emit::translate_mesh_vertex_indexed(&self.container, emu, ps_dxil)
+        } else {
+            larp_shader::emit::translate_mesh_vertex(&self.container, emu, ps_dxil)
+        }
+        .map_err(|e| e.to_string())?;
         Ok(Translated {
             host,
             used: io.used.clone(),

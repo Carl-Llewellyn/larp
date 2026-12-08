@@ -781,6 +781,23 @@ mod corpus {
                     continue;
                 }
             }
+            // the indexed vertex program: refused where an output needs the corner, else valid
+            match super::super::translate_mesh_vertex_indexed(&bytes, emu, None) {
+                Err(e) => note(format!("(info) indexed: {e}")),
+                Ok(ix) => {
+                    if let Some(v) = v.as_mut() {
+                        let mut d = ix.dxil.clone();
+                        if let Err(e) = v.validate(&mut d) {
+                            note(format!("indexed vertex invalid: {}", e.lines().take(2).collect::<Vec<_>>().join(" | ")));
+                            continue;
+                        }
+                    }
+                    note("(info) indexed: ok".into());
+                    if let Some(o) = &out {
+                        std::fs::write(o.join(format!("{stem}.imvs.dxil")), &ix.dxil).unwrap();
+                    }
+                }
+            }
             ok += 1;
             if let Some(o) = &out {
                 std::fs::write(o.join(format!("{stem}.io.cs.dxil")), &cs.dxil).unwrap();

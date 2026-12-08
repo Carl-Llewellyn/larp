@@ -36,6 +36,18 @@ pub(crate) fn null_shape() -> bool {
     })
 }
 
+/// Mesh vertex mode drawn indexed (`crate::pipeline::host` `mesh_vertex_mode`): each vertex computed once, from
+/// the index buffer the compute step writes, not once per corner. On unless `LARP_MESH_FAST_INDEXED=0`; pipelines
+/// whose pixel program reads a per-primitive value or barycentric weights keep the corner draw.
+pub(crate) fn mesh_fast_indexed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_FAST_INDEXED").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "perf: mesh vertex mode drawn indexed (LARP_MESH_FAST_INDEXED, on unless 0)");
+        on
+    })
+}
+
 /// Mesh vertex mode (`crate::pipeline::host` `mesh_emulation`): off unless `LARP_MESH_FAST=1`.
 pub(crate) fn mesh_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
