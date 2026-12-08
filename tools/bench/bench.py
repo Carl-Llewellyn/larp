@@ -277,14 +277,14 @@ class Watch:
         env["LARP_BEACON"] = winpath(self.beacon)
         env["LARP_INPUT_CONTROL"] = winpath(self.control)
         env.setdefault("LARP_ROUTE", "watch")  # the control gate in the beacon, on every run
+        # Frames on demand (a file named `now`): proof of the game's state at each change of it.
+        self.cap = BENCH / f"cap-{self.run}"
+        self.cap.mkdir(exist_ok=True)
+        env["LARP_CAPTURE"] = winpath(self.cap)
+        env["LARP_CAPTURE_FRAME_ONLY"] = "1"
         if env.get("LARP_ROUTE") != "watch":
             self.go = BENCH / f"go-{self.run}"
             env["LARP_ROUTE_GO"] = winpath(self.go)
-            # Frames on demand (a file named `now`): proof of where the route put the player.
-            self.cap = BENCH / f"cap-{self.run}"
-            self.cap.mkdir(exist_ok=True)
-            env["LARP_CAPTURE"] = winpath(self.cap)
-            env["LARP_CAPTURE_FRAME_ONLY"] = "1"
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
@@ -457,7 +457,11 @@ class Watch:
         if gate is not None and PHASE_ORDER.index(self.max_phase) < PHASE_ORDER.index("in_control"):
             # The game's own state (route.rs's control gate): player control on, playing, the gameplay
             # camera, faded in, no loading screen, no switch, for 5 s. Until then hold A (skips cutscenes).
+            if gate.get("bits") != getattr(self, "shot_bits", None):
+                self.shot_bits = gate.get("bits")
+                self.shot(f"gate-{gate.get('bits')}")
             if gate.get("ok") and gate.get("for", 0) >= 5:
+                self.shot("in_control")
                 self.mark("in_control", f"the game says so: control bits {gate.get('bits')} for {gate.get('for')} s; focus {pos}")
                 self.control_since = now
                 if getattr(self, "go", None):
@@ -469,7 +473,7 @@ class Watch:
                 if gate.get("bits") != getattr(self, "gate_bits", None):
                     self.gate_bits = gate.get("bits")
                     self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, now - self.t0, "probe",
-                                   f"not controllable yet: control bits {gate.get('bits')} of 63; holding A"))
+                                   f"not controllable yet: control bits {gate.get('bits')} (need 4|8|16|32); holding A"))
             return
         if self.max_phase != "in_control" and PHASE_ORDER.index(self.max_phase) < PHASE_ORDER.index("in_control"):
             pr = getattr(self, "probe", None)

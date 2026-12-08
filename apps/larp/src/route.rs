@@ -102,10 +102,12 @@ natives! {
     IS_PLAYER_SWITCH_IN_PROGRESS = "IS_PLAYER_SWITCH_IN_PROGRESS", 0xAD68_86E2_12DF_34E0, 0x445_FE00;
 }
 
-/// What the game's own scripts say about control, as bits: 1 player control on, 2 player
-/// playing, 4 the gameplay camera rendering (not a cutscene's or a scripted one), 8 the screen
-/// faded in, 16 no loading screen, 32 no player switch. All six: the player can play.
-const CONTROL_ALL: u8 = 63;
+/// What the game's own scripts say about control, as bits: 1 openrage's IS_PLAYER_CONTROL_ON
+/// (its handler in fact asks for an object of class 0xD5CBB7E8, an interaction: reported only),
+/// 2 player playing (flickers in play: reported only), 4 the gameplay camera rendering (not a
+/// cutscene's), 8 the screen faded in, 16 no loading screen, 32 no player switch. The gate
+/// needs the last four ([`CONTROL_NEED`]).
+const CONTROL_NEED: u8 = 4 | 8 | 16 | 32;
 /// How long all six must hold before the gate opens.
 const CONTROL_STABLE: Duration = Duration::from_secs(5);
 /// (bits, since when they have all held).
@@ -131,7 +133,7 @@ fn update_control() -> Step<()> {
     if bits != c.0 {
         tracing::info!(bits = format!("{bits:#08b}"), "bench route: control state");
     }
-    c.1 = if bits == CONTROL_ALL { c.1.or(Some(Instant::now())) } else { None };
+    c.1 = if bits & CONTROL_NEED == CONTROL_NEED { c.1.or(Some(Instant::now())) } else { None };
     c.0 = bits;
     Ok(())
 }
@@ -147,7 +149,7 @@ fn control_json() -> String {
     format!(
         "{{\"bits\":{},\"ok\":{},\"for\":{:.1}}}",
         c.0,
-        c.0 == CONTROL_ALL,
+        c.0 & CONTROL_NEED == CONTROL_NEED,
         c.1.map_or(0.0, |t| t.elapsed().as_secs_f32())
     )
 }
