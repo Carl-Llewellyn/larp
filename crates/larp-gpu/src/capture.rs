@@ -457,10 +457,13 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `LARP_CAPTURE_FRAME_ONLY`: a `now` capture saves the presented frame only, no targets.
+    static FRAME_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // `recorded` first: its `listed` is what finds the file.
     recorded(window).is_some_and(|frame| {
         folder().is_some()
-            && (on_demand(frame) || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
+            && ((on_demand(frame) && !*FRAME_ONLY.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_FRAME_ONLY")))
+                || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
     })
 }
 

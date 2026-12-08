@@ -283,6 +283,7 @@ class Watch:
             self.cap = BENCH / f"cap-{self.run}"
             self.cap.mkdir(exist_ok=True)
             env["LARP_CAPTURE"] = winpath(self.cap)
+            env["LARP_CAPTURE_FRAME_ONLY"] = "1"
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
