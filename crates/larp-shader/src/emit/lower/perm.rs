@@ -323,6 +323,7 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
+                emulate_mesh: false,
             })
             .expect("lower");
             let mut dxil = l.dxil;
@@ -333,6 +334,7 @@ mod tests {
             }
             HostShader {
                 stage: HwStage::Cs,
+                mesh_emu: None,
                 dxil,
                 user_data: l.user_data,
                 static_samplers: Vec::new(),

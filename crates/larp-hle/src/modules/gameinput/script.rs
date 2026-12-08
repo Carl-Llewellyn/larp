@@ -448,6 +448,7 @@ mod tests {
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+            control: None,
         }
     }
 

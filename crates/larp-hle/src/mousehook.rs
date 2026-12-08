@@ -200,8 +200,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
-        eprintln!("larp: mousehook look_returned: a return with no call of its own on this thread; stopping");
-        std::process::abort();
+        crate::hook_return_lost("the mouse look hook (mousehook)");
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
