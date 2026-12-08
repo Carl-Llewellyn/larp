@@ -367,6 +367,25 @@ pub fn translate_mesh_emulated(container: &[u8]) -> Result<HostShader, ShaderErr
     lower::with_mesh_emulation(|| translate(container))
 }
 
+/// Whether the mesh vertex mode takes `hash`'s first-lane reads as the lane's own value where
+/// the lowering's analyses cannot show every lane holds it: every program with
+/// `LARP_MESH_VS_READS=all`, else those listed (one 16-digit hex hash a line) in the file
+/// `LARP_MESH_VS_LIST` names. The console's compiler reads one lane only of values it treats as
+/// uniform, so this is wrong only for a deliberate broadcast in the program. A list is made
+/// offline, e.g. of the programs meshemu-conv's analysis (`divergent_wave_reads`) proves uniform.
+pub fn mesh_vs_reads_uniform(hash: u64) -> bool {
+    static RULE: std::sync::OnceLock<(bool, std::collections::HashSet<u64>)> = std::sync::OnceLock::new();
+    let (all, list) = RULE.get_or_init(|| {
+        let all = std::env::var("LARP_MESH_VS_READS").is_ok_and(|v| v.trim() == "all");
+        let list = std::env::var_os("LARP_MESH_VS_LIST")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect())
+            .unwrap_or_default();
+        (all, list)
+    });
+    *all || list.contains(&hash)
+}
+
 /// [`translate_mesh_emulated`] writing only index words and per-primitive values: the
 /// vertices are the vertex program's ([`translate_mesh_vertex`]). Same buffer layout
 /// ([`HostShader::mesh_emu`]); the vertex records are left unwritten.

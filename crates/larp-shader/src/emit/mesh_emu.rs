@@ -739,7 +739,11 @@ mod corpus {
     fn mesh_vs_corpus() {
         let Some(dir) = std::env::var_os("LARP_MESH_CORPUS") else { return };
         let out = std::env::var_os("LARP_MESH_OUT").map(std::path::PathBuf::from);
+        // The validator loads on Windows only; elsewhere write the outputs and run `dxv` on them.
+        #[cfg(windows)]
         let mut v = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()).ok();
+        #[cfg(not(windows))]
+        let mut v: Option<super::super::validator::Validator> = None;
         println!("validator: {}", if v.is_some() { "loaded" } else { "NOT loaded" });
         let mut reasons = std::collections::BTreeMap::<String, u32>::new();
         let (mut ok, mut all) = (0, 0);

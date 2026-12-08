@@ -12002,7 +12002,7 @@ impl<'a> Lower<'a> {
                     // groups' (no other lane of the group to read).
                     let group = matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                         if inst.read(Reg::V(reg)).is_some_and(|x| vs.group.contains(&x)));
-                    if alike || group {
+                    if alike || group || super::mesh_vs_reads_uniform(super::by_hash::current_hash()) {
                         return int(self, a);
                     }
                     #[cfg(test)]

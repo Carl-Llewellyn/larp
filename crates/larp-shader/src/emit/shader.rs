@@ -660,13 +660,13 @@ impl Shader {
     }
 
     fn emu_handle_at(&mut self, class: u8, register: u32) -> V {
-        let z = self.m.i32(0);
+        // the index is the register itself (inside the binding's range), not its place in it
         let r = self.m.i32(register);
         let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(class)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
-        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, z, f]);
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
         match class {
             0 => self.annotate(block, h, 11, 0),
             1 => self.annotate(block, h, 11 | 0x1000, 0),
