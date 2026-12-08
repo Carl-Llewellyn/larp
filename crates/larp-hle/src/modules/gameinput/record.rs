@@ -1,15 +1,20 @@
-//! Pad recording, `LARP_INPUT_RECORD=<path>`: host pad slot 0 written as a
-//! `LARP_INPUT_SCRIPT` ([`super::script`]) that plays it back, for runs that
-//! repeat one played route. Times are `c<seconds>` from the control anchor
+//! Input recording, `LARP_INPUT_RECORD=<path>`: what the host gives (pad
+//! slot 0, the keys held, raw mouse motion, wheel, buttons and capture)
+//! written as a `LARP_INPUT_SCRIPT` ([`super::script`]) that plays it back,
+//! for runs that repeat one played route. Keys and mouse are taken where they
+//! enter larp (the source's keys; `WM_INPUT`), ahead of every mapping, so the
+//! replay goes through the same mapping as the play did. Times are `c<seconds>` from the control anchor
 //! ([`super::script::anchor`]): the moment the game's own control gate opens
 //! (apps/larp `route.rs`, `LARP_ROUTE=watch` or any route). Loading and
 //! cutscenes take a different time on each run; the anchor is the same
 //! moment of play on all of them. Nothing is written before it.
 //!
-//! At the anchor the pad's whole state is written, then each change as it
-//! is polled (every 8 ms): buttons as `down`/`up`, a stick as `stick` when
+//! At the anchor the whole state is written, then each change as it is
+//! polled (every 8 ms): pad buttons as `down`/`up`, a stick as `stick` when
 //! either axis moved by [`STICK_STEP`] or came to rest, a trigger as
-//! `trigger` likewise. The file is flushed twice a second, so a crash loses
+//! `trigger` likewise; keys as `key down`/`key up`; the motion and wheel of
+//! the poll as one `mouse`/`wheel` step; the mouse buttons and capture when
+//! they change. The file is flushed twice a second, so a crash loses
 //! at most the last half second.
 
 use std::fs::File;
@@ -17,7 +22,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::{PadState, Source};
+use super::{KeyState, PadState, Source, mouse};
 
 /// The least change of a stick axis or trigger that is written: about one
 /// 8-bit step, finer than any pad's own noise floor after its dead zone.
@@ -53,6 +58,29 @@ fn changes(from: &PadState, to: &PadState, at: f64) -> Vec<String> {
     lines
 }
 
+/// The lines that take the keys held from `from` to `to` (by virtual key).
+fn key_changes(from: &[KeyState], to: &[KeyState], at: f64) -> Vec<String> {
+    let t = format!("c{at:.3}");
+    let mut lines = Vec::new();
+    for k in from {
+        if !to.iter().any(|n| n.virtual_key == k.virtual_key) {
+            lines.push(format!("{t} key up {}", k.virtual_key));
+        }
+    }
+    for k in to {
+        if !from.iter().any(|o| o.virtual_key == k.virtual_key) {
+            lines.push(format!(
+                "{t} key down {} {} {} {}",
+                k.virtual_key,
+                k.scan_code,
+                k.code_point,
+                u8::from(k.dead_key)
+            ));
+        }
+    }
+    lines
+}
+
 /// The host's input, slot 0's pad written down from the anchor on.
 struct Recorder {
     host: Box<dyn Source>,
@@ -60,22 +88,48 @@ struct Recorder {
     path: PathBuf,
     /// The last state written (rest until the anchor).
     written: PadState,
+    /// Slot 0's pad, as last polled.
+    pad: PadState,
+    keys: Vec<KeyState>,
+    mouse_buttons: u32,
+    /// The capture state written (none before the anchor).
+    captured: Option<bool>,
     lines: u64,
     flushed: Instant,
 }
 
 impl Recorder {
-    fn note(&mut self, pad: PadState) {
+    /// Once a poll, after its pads: the changes since the last.
+    fn note(&mut self, keys: &[KeyState]) {
+        let (dx, dy, wheel, buttons) = mouse::take_recorded();
         let Some(anchor) = super::script::anchor() else { return };
         let now = Instant::now();
         let at = now.saturating_duration_since(anchor).as_secs_f64();
-        let lines = changes(&self.written, &pad, at);
+        let t = format!("c{at:.3}");
+        let mut lines = changes(&self.written, &self.pad, at);
+        self.written = self.pad;
+        let captured = mouse::mouse_captured();
+        if self.captured != Some(captured) {
+            lines.push(format!("{t} capture {}", u8::from(captured)));
+            self.captured = Some(captured);
+        }
+        if buttons != self.mouse_buttons {
+            lines.push(format!("{t} mbuttons {buttons}"));
+            self.mouse_buttons = buttons;
+        }
+        lines.extend(key_changes(&self.keys, keys, at));
+        self.keys = keys.to_vec();
+        if dx != 0 || dy != 0 {
+            lines.push(format!("{t} mouse {dx} {dy}"));
+        }
+        if wheel != 0 {
+            lines.push(format!("{t} wheel {wheel}"));
+        }
         if !lines.is_empty() {
             for line in &lines {
                 let _ = writeln!(self.out, "{line}");
             }
             self.lines += lines.len() as u64;
-            self.written = pad;
         }
         if now.duration_since(self.flushed) >= FLUSH {
             if let Err(e) = self.out.flush() {
@@ -90,12 +144,14 @@ impl Source for Recorder {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let pad = self.host.pad(slot);
         if slot == 0 {
-            self.note(pad.unwrap_or_default());
+            self.pad = pad.unwrap_or_default();
         }
         pad
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
-        self.host.keys()
+        let keys = self.host.keys();
+        self.note(&keys);
+        keys
     }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
@@ -111,13 +167,21 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     match File::create(&path) {
         Ok(f) => {
             let mut out = BufWriter::new(f);
-            let _ = writeln!(out, "# larp pad recording: host pad slot 0, seconds from the control anchor (c<seconds>)");
-            tracing::info!(path = %path.display(), "input record: host pad slot 0 from the control anchor on");
+            let _ = writeln!(
+                out,
+                "# larp input recording: pad slot 0, keys, mouse; seconds from the control anchor (c<seconds>)"
+            );
+            tracing::info!(path = %path.display(), "input record: pad slot 0, keys and mouse from the control anchor on");
+            mouse::set_recording(true);
             Box::new(Recorder {
                 host,
                 out,
                 path,
                 written: PadState::default(),
+                pad: PadState::default(),
+                keys: Vec::new(),
+                mouse_buttons: 0,
+                captured: None,
                 lines: 0,
                 flushed: Instant::now(),
             })
@@ -151,6 +215,20 @@ mod tests {
         // Back to rest: ups, and the stick and trigger at 0 (which hand them back).
         let back = changes(&held, &rest, 2.0);
         assert_eq!(back, ["c2.000 up A", "c2.000 up RIGHT_SHOULDER", "c2.000 stick l 0.0000 0.0000", "c2.000 trigger r 0.0000"]);
+    }
+
+    #[test]
+    fn keys_are_written_down_and_up_and_read_back() {
+        use super::super::KeyState;
+        use super::key_changes;
+        let w = KeyState { scan_code: 17, code_point: 119, virtual_key: 87, dead_key: false };
+        let shift = KeyState { scan_code: 42, code_point: 0, virtual_key: 16, dead_key: false };
+        let down = key_changes(&[], &[w, shift], 0.5);
+        assert_eq!(down, ["c0.500 key down 87 17 119 0", "c0.500 key down 16 42 0 0"]);
+        let up = key_changes(&[w, shift], &[shift], 0.75);
+        assert_eq!(up, ["c0.750 key up 87"]);
+        let text = [down, up].concat().join("\n");
+        assert_eq!(super::super::script::parse_for_tests(&text), Ok(3));
     }
 
     #[test]

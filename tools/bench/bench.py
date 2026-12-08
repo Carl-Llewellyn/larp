@@ -453,6 +453,11 @@ class Watch:
             for st in steps:
                 f.write(st + "\n")
 
+    def skip_step(self, ms=3000):
+        """The press that skips a cutscene or confirms the front end: pad A, or with the job's `keyboard`
+        (a keyboard-and-mouse replay, LARP_INPUT_SCRIPT) Enter (confirm = A), so no pad gets connected."""
+        return f"keypress 13 {ms}" if self.p.get("keyboard") else f"press A {ms}"
+
     def control_step(self):
         """In game: hold A to skip the prologue, then prove the player is controllable (the left stick, the
         pad's D, moves the focus well beyond its drift without input) and mark `in_control`. After that,
@@ -477,7 +482,7 @@ class Watch:
                     self.mark("route_go", "the route may begin")
             elif not gate.get("ok") and now - getattr(self, "skip_at", 0) >= 10:
                 self.skip_at = now
-                self.send("press A 3000")
+                self.send(self.skip_step())
                 if gate.get("bits") != getattr(self, "gate_bits", None):
                     self.gate_bits = gate.get("bits")
                     self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, now - self.t0, "probe",
@@ -486,7 +491,7 @@ class Watch:
         if self.max_phase != "in_control" and PHASE_ORDER.index(self.max_phase) < PHASE_ORDER.index("in_control"):
             pr = getattr(self, "probe", None)
             if pr is None:  # skip whatever plays (hold A 3 s), then wait 4 s and probe
-                self.send("press A 3000")
+                self.send(self.skip_step())
                 self.probe = {"step": "skip", "t": now}
             elif pr["step"] == "skip" and now - pr["t"] >= 7:
                 pr.update(step="idle", t=now, p0=pos)
@@ -508,7 +513,7 @@ class Watch:
                                    f"not controllable yet: moved {moved:.2f} m vs drift {drift:.2f} m (try {tries})"))
                     self.probe = {"step": "skip", "t": now - 7 if tries % 3 else now, "tries": tries}
                     if tries % 3 == 0:
-                        self.send("press A 3000")
+                        self.send(self.skip_step())
             return
         r = b.get("route") or {}
         if r.get("stage") == "walk":
@@ -553,7 +558,7 @@ class Watch:
         if b["phase"] == "front" and b["sessions"] == 0 and (busy == 0 and idle_for >= 10 or waited or released) \
                 and time.time() - self.last_press >= 4:
             with open(self.control, "a") as f:
-                f.write("press A\n")
+                f.write(self.skip_step(150) + "\n")
             self.last_press = time.time()
             self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, time.time() - self.t0, "input", "press A (enter_game)"))
 

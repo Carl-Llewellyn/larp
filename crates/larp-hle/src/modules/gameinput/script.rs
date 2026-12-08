@@ -17,19 +17,32 @@
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
 //!                                 next; 0 0 hands it back to the host
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         key down <vk> <scan> <char> <dead>   a key held, as the host
+//!                                 gives it (virtual key, scan code, code
+//!                                 point, dead key 0/1), until `key up`
+//!         key up <vk>
+//!         keypress <vk> [<ms>]    a key down, held <ms> (150), up
+//!         mouse <dx> <dy>         raw mouse motion (counts), as `WM_INPUT`
+//!         wheel <delta>           mouse wheel (signed, after inversion)
+//!         mbuttons <mask>         the mouse buttons held (larp's MB_ bits)
+//!         capture <0|1>           whether the mouse is captured
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//!
+//! Pad slot 0 is connected only when the script, or the control file, has a
+//! pad step (press, down, up, stick, trigger): a keyboard and mouse
+//! recording ([`super::record`]) plays back with no pad, as it was played.
 
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, Source, UP, VIEW, X, Y,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, Source, UP, VIEW, X, Y, mouse,
 };
 
 pub(super) const BUTTONS: [(&str, u32); 14] = [
@@ -85,6 +98,20 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    KeyDown(KeyState),
+    KeyUp(u8),
+    KeyPress(u8, Duration),
+    Mouse(i32, i32),
+    Wheel(i32),
+    MouseButtons(u32),
+    Capture(bool),
+}
+
+impl What {
+    /// Whether the step acts on pad slot 0 (which it then connects).
+    fn pad(&self) -> bool {
+        matches!(self, What::Press(..) | What::Down(_) | What::Up(_) | What::Stick(..) | What::Trigger(..))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,8 +136,34 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::KeyDown(k) => write!(
+                f,
+                "key down {} {} {} {}",
+                k.virtual_key,
+                k.scan_code,
+                k.code_point,
+                u8::from(k.dead_key)
+            ),
+            What::KeyUp(vk) => write!(f, "key up {vk}"),
+            What::KeyPress(vk, held) => write!(f, "keypress {vk} {}", held.as_millis()),
+            What::Mouse(dx, dy) => write!(f, "mouse {dx} {dy}"),
+            What::Wheel(d) => write!(f, "wheel {d}"),
+            What::MouseButtons(m) => write!(f, "mbuttons {m}"),
+            What::Capture(on) => write!(f, "capture {}", u8::from(on)),
         }
     }
+}
+
+fn number<T: std::str::FromStr>(word: &str, what: &str) -> Result<T, String> {
+    word.parse::<T>().map_err(|_| format!("`{word}` is no {what}"))
+}
+
+fn hold(word: &str) -> Result<Duration, String> {
+    word.parse::<u64>()
+        .ok()
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .ok_or_else(|| format!("`{word}` is no hold in milliseconds"))
 }
 
 fn seconds(word: &str, number: &str) -> Result<Duration, String> {
@@ -181,7 +234,24 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        ["key", "down", vk, scan, ch, dead] => What::KeyDown(KeyState {
+            virtual_key: number(vk, "virtual key")?,
+            scan_code: number(scan, "scan code")?,
+            code_point: number(ch, "code point")?,
+            dead_key: number::<u8>(dead, "dead-key flag")? != 0,
+        }),
+        ["key", "up", vk] => What::KeyUp(number(vk, "virtual key")?),
+        ["keypress", vk] => What::KeyPress(number(vk, "virtual key")?, PRESS),
+        ["keypress", vk, ms] => What::KeyPress(number(vk, "virtual key")?, hold(ms)?),
+        ["mouse", dx, dy] => What::Mouse(number(dx, "motion")?, number(dy, "motion")?),
+        ["wheel", d] => What::Wheel(number(d, "wheel delta")?),
+        ["mbuttons", m] => What::MouseButtons(number(m, "button mask")?),
+        ["capture", on] => What::Capture(number::<u8>(on, "0 or 1")? != 0),
+        _ => {
+            return Err(
+                "not a step (press, down, up, stick, trigger, key, keypress, mouse, wheel, mbuttons, capture)".into(),
+            );
+        }
     })
 }
 
@@ -249,9 +319,43 @@ struct Scripted {
     /// (without a time: each happens when read); how far it was read, and
     /// when it was last looked at.
     control: Option<(std::path::PathBuf, u64, Instant)>,
+    /// Keys the script holds, on top of the host's.
+    keys: Vec<KeyState>,
+    /// A keypress's release: when, and the virtual key.
+    key_releases: Vec<(Instant, u8)>,
+    /// Whether pad slot 0 is the script's (a pad step was seen).
+    uses_pad: bool,
 }
 
 impl Scripted {
+    fn new(host: Box<dyn Source>, started: Instant, steps: Vec<Step>, control: Option<(std::path::PathBuf, u64, Instant)>) -> Self {
+        let uses_pad = steps.iter().any(|s| s.what.pad());
+        Scripted {
+            host,
+            started,
+            pending: steps,
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            triggers: [None; 2],
+            control,
+            keys: Vec::new(),
+            key_releases: Vec::new(),
+            uses_pad,
+        }
+    }
+
+    fn key_down(&mut self, key: KeyState) {
+        self.keys.retain(|k| k.virtual_key != key.virtual_key);
+        self.keys.push(key);
+        self.key_releases.retain(|&(_, vk)| vk != key.virtual_key);
+    }
+
+    fn key_up(&mut self, vk: u8) {
+        self.keys.retain(|k| k.virtual_key != vk);
+        self.key_releases.retain(|&(_, v)| v != vk);
+    }
+
     /// Steps appended to the control file since the last look (every
     /// 100 ms), due now. A bad line is logged and skipped.
     fn read_control(&mut self) {
@@ -282,6 +386,7 @@ impl Scripted {
             match what(&words) {
                 Ok(what) => {
                     tracing::info!("input control: {what}");
+                    self.uses_pad |= what.pad();
                     self.pending.push(Step { when: When::Seconds(now), what });
                 }
                 Err(e) => tracing::warn!("input control: `{line}` skipped: {e}"),
@@ -298,6 +403,14 @@ impl Scripted {
             let due = at <= now;
             if due {
                 *buttons &= !bit;
+            }
+            !due
+        });
+        let keys = &mut self.keys;
+        self.key_releases.retain(|&(at, vk)| {
+            let due = at <= now;
+            if due {
+                keys.retain(|k| k.virtual_key != vk);
             }
             !due
         });
@@ -339,6 +452,16 @@ impl Scripted {
                 }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::KeyDown(key) => self.key_down(key),
+                What::KeyUp(vk) => self.key_up(vk),
+                What::KeyPress(vk, held) => {
+                    self.key_down(KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false });
+                    self.key_releases.push((now + held, vk));
+                }
+                What::Mouse(dx, dy) => mouse::inject_motion(dx, dy),
+                What::Wheel(d) => mouse::inject_wheel(d),
+                What::MouseButtons(m) => mouse::inject_buttons(m),
+                What::Capture(on) => mouse::inject_capture(on),
             }
         }
     }
@@ -368,10 +491,19 @@ impl Source for Scripted {
             return host;
         }
         self.advance();
+        if !self.uses_pad {
+            return host;
+        }
         Some(self.over(host.unwrap_or_default()))
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
-        self.host.keys()
+        let mut keys = self.host.keys();
+        for key in &self.keys {
+            if !keys.iter().any(|k| k.virtual_key == key.virtual_key) {
+                keys.push(*key);
+            }
+        }
+        keys
     }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
@@ -455,18 +587,10 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
         steps = steps.len(),
         control = ?control.as_ref().map(|c| &c.0),
         process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-        "input script: played on pad slot 0, which is connected from now on"
+        pad = steps.iter().any(|s| s.what.pad()),
+        "input script: played (pad slot 0 connected once a pad step is seen; keys and mouse beside it)"
     );
-    Box::new(Scripted {
-        host,
-        started,
-        pending: steps,
-        buttons: 0,
-        releases: Vec::new(),
-        sticks: [None; 2],
-        triggers: [None; 2],
-        control,
-    })
+    Box::new(Scripted::new(host, started, steps, control))
 }
 
 #[cfg(test)]
@@ -488,16 +612,37 @@ mod tests {
     }
 
     fn scripted(text: &str) -> Scripted {
-        Scripted {
-            host: Box::new(NoPad),
-            started: Instant::now(),
-            pending: parse(text).unwrap(),
-            buttons: 0,
-            releases: Vec::new(),
-            sticks: [None; 2],
-            triggers: [None; 2],
-            control: None,
-        }
+        Scripted::new(Box::new(NoPad), Instant::now(), parse(text).unwrap(), None)
+    }
+
+    #[test]
+    fn keys_are_held_and_let_go_and_no_pad_appears_without_pad_steps() {
+        let mut s = scripted("0s key down 87 17 119 0\n0s keypress 13 1\n");
+        assert_eq!(s.pad(0), None, "a keyboard script connects no pad");
+        let held: Vec<u8> = s.keys().iter().map(|k| k.virtual_key).collect();
+        assert_eq!(held, [87, 13]);
+        assert_eq!(s.keys()[0].scan_code, 17);
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = s.pad(0);
+        let held: Vec<u8> = s.keys().iter().map(|k| k.virtual_key).collect();
+        assert_eq!(held, [87], "the keypress is let go after its hold");
+        let mut s = scripted("0s key down 87 17 119 0\n0s key up 87\n");
+        let _ = s.pad(0);
+        assert!(s.keys().is_empty());
+        // A pad step connects the pad.
+        let mut s = scripted("0s press A\n");
+        assert!(s.pad(0).is_some());
+    }
+
+    #[test]
+    fn mouse_steps_read_and_print_back() {
+        let text = "c1 mouse -12 7\nc1 wheel -120\nc1 mbuttons 3\nc1 capture 1\nc1 key down 65 30 97 0\nc1 key up 65\nc1 keypress 13 3000\n";
+        let steps = parse(text).expect("read");
+        let back: Vec<String> = steps.iter().map(|s| s.what.to_string()).collect();
+        assert_eq!(
+            back,
+            ["mouse -12 7", "wheel -120", "mbuttons 3", "capture 1", "key down 65 30 97 0", "key up 65", "keypress 13 3000"]
+        );
     }
 
     #[test]
