@@ -122,12 +122,13 @@ pub fn start() {
                 let focus = focus().map_or("null".to_owned(), |[x, y, z]| format!("[{x:.2},{y:.2},{z:.2}]"));
                 let held = larp_hle::modules::d3d12x::holding_input();
                 let json = format!(
-                    "{{\"pid\":{},\"focus\":{focus},\"t\":{:.3},\"phase\":\"{p}\",\"ticks\":{ticks},\"frames\":{frames},\"tick_hz\":{:.2},\"frame_hz\":{:.2},\"sessions\":{},\"pipelines\":{{\"made\":{made},\"loaded\":{loaded},\"making\":{making},\"queued\":{waiting},\"held\":{held}}}}}\n",
+                    "{{\"pid\":{},\"focus\":{focus},\"t\":{:.3},\"phase\":\"{p}\",\"ticks\":{ticks},\"frames\":{frames},\"tick_hz\":{:.2},\"frame_hz\":{:.2},\"sessions\":{},\"route\":{},\"pipelines\":{{\"made\":{made},\"loaded\":{loaded},\"making\":{making},\"queued\":{waiting},\"held\":{held}}}}}\n",
                     std::process::id(),
                     now_us() as f64 / 1e6,
                     (ticks - ticks_then) as f64 / dt,
                     (frames - frames_then) as f64 / dt,
                     SESSIONS.load(Relaxed),
+                    crate::route::beacon_json(),
                 );
                 (ticks_then, frames_then, then) = (ticks, frames, Instant::now());
                 let tmp = path.with_extension("tmp");
