@@ -86,7 +86,9 @@ def over_1080p(line):
                 return f"{m.group(0)}"
     if m := DRAW_TARGETS.search(line):
         for t in re.finditer(r"(\d+)x(\d+)( f\d+)?", m.group(1)):
-            if int(t.group(1)) > MAX_W:
+            w, h = int(t.group(1)), int(t.group(2))
+            # square targets are atlases, shadow maps and probes, not the screen
+            if w > MAX_W and w != h:
                 return f"draw target {t.group(0)}"
     if m := re.search(r"more than one plane.*?over=\[([^\]]*)\]", line):
         for t in re.finditer(r"\((\d+), (\d+)\)", m.group(1)):
