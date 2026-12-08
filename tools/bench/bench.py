@@ -394,6 +394,10 @@ class Watch:
         cap = getattr(self, "cap", None)
         if not cap:
             return
+        if self.p.get("dumps") and not re.fullmatch(r"c\d+", label):
+            # a full dump stalls the game for seconds while a replay's input runs on: only the frames the
+            # replay asked for (c<seconds>), none of the state shots before them
+            return
         (cap / "now").touch()
         self.pending_shots = getattr(self, "pending_shots", []) + [(label, time.time())]
 
