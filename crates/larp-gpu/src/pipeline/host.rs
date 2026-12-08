@@ -1617,7 +1617,10 @@ impl HostPipeline {
         }
         tracing::trace!(?shaders, group_bytes = emu.group_bytes(), "host pipeline: made (mesh vertex mode)");
         crate::host::name(&pso, || format!("{shaders:?} (mesh vertex mode)"));
-        MESH_VERTEX_MODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = MESH_VERTEX_MODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() || n % 1000 == 0 {
+            tracing::info!(made = n, "mesh vertex mode: pipelines made so");
+        }
         Some(HostPipeline {
             compute: false,
             mesh: true,
