@@ -1,0 +1,39 @@
+# Performance plan (2026-12-08)
+
+Order agreed with the user: lighting first (so we optimise the frame we keep), then before/after A/Bs of each
+item below. Every number must come from a state-gated measurement (in world, compile queue empty, fixed spot);
+see memory `profiling-know-game-state`.
+
+## Where the frame goes (last runs, not yet state-gated)
+
+- Run 164 (5700 XT, merged f1fc0ad): 12.6 fps, 79 ms/frame, "the card about 100% busy", the submitting thread
+  waiting for the card ~15 ms a frame. Run 162 (1080 Ti) the same shape. **GPU-bound on both cards**: CPU work
+  raises fps only once GPU time per frame comes down.
+- Both runs still had 16-19k pipelines queued while "in game": not valid baselines.
+- Run 164 counted ~107k console-instruction exceptions a second (16.7M total, 19 GB zeroed by `clzero` loops).
+- Run 164 (AMD) logged 3,010 vkd3d-proton "Invalidating descriptor heap due to meta command" warnings.
+
+## Measurement first
+
+`bench.py` job kind `measure`: wait for in-world ticks, compile queue empty, a fixed save spot (position via
+`larp_game::hooks::Hooks::focus`); then 60 s of frame time, card busy %, per-program card time
+(`LARP_CARD_TIMES=1`) and per-thread CPU (perf). Anything else ends the run as invalid.
+
+## Items, in order
+
+| # | Item | Where it is | Expected | Status |
+|---|---|---|---|---|
+| 1 | `LARP_RT_FALLBACK` (title's own non-RT lighting) | branch `lighting/rt-fallback` d7d9863 | visual; `no-bvh` also saves BVH work | user A/B in progress |
+| 2 | `LARP_PATCH_CLZERO` / `LARP_PATCH_WAITS` | branch `perf/console-insn-patch` ca99ac7, from larp-dilih via `gimmzy_fork` | CPU: removes the exception storm | ported, not built; A/B `report` vs `1` |
+| 3 | Mesh emulation fast paths: mesh shader run as the vertex shader when threads share nothing; "corner" path (one draw per mesh dispatch, indirect records converted on the GPU) | `refs/cicicitroen__pascal-gtx10` (meshemu, `docs/DESIGN.md`) | GPU: meshemu measured emulation at 31-44% of GPU time; +23% from corner path | the biggest GPU lever on both cards (RDNA1 emulates too) |
+| 4 | Top GPU programs by card time | from the first `measure` runs | GPU | after baselines |
+| 5 | `target-cpu=haswell` + fat LTO build profile | not in larp | CPU ~+4.6% (foxhound, Windows) | easy |
+| 6 | AMD descriptor-heap invalidation by meta commands | vkd3d-proton | AMD CPU/GPU | investigate |
+| 7 | CNF's default-on switches (30) | `refs/Oryx89__cnf` | unmeasured by its authors | measure one by one, later |
+| 8 | `WINE_MAP` port | `refs-pass1.md` | CPU, large | only if perf shows mapping changes on top |
+
+Already done: RAM at 2666 MT/s (was 2133), CPU governor/AMD power profile set by the bench, mimalloc,
+retired objects off the main threads, core placement. Noted for later (user's decision): `mitigations=off`.
+
+Correctness items found alongside (not perf): Darner's particle soft-edge fix (VIctory e29391f; check upstream),
+the two 1080 Ti Xid 13 hashes (`tools/linux/README.md`).
