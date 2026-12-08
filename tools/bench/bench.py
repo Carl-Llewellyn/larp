@@ -279,6 +279,10 @@ class Watch:
         if env.get("LARP_ROUTE"):
             self.go = BENCH / f"go-{self.run}"
             env["LARP_ROUTE_GO"] = winpath(self.go)
+            # Frames on demand (a file named `now`): proof of where the route put the player.
+            self.cap = BENCH / f"cap-{self.run}"
+            self.cap.mkdir(exist_ok=True)
+            env["LARP_CAPTURE"] = winpath(self.cap)
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
@@ -352,7 +356,39 @@ class Watch:
         else:
             self.pipelines_zero_since = None
         self.route_step(b)
+        self.collect_shots()
+        r = b.get("route") or {}
+        # a second frame late in each hold (the hold itself is measured: not at its start)
+        if r.get("stage") == "hold" and 40 < r.get("for", 0) < 42 and getattr(self, "late_shot", None) != r.get("spot"):
+            self.late_shot = r.get("spot")
+            self.shot(f"{r['spot']}-hold-late")
         self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, ph, json.dumps(b)))
+
+    def shot(self, label):
+        """Asks larp for a frame (LARP_CAPTURE's `now`); the next new frame-*.png is named after `label`."""
+        cap = getattr(self, "cap", None)
+        if not cap:
+            return
+        (cap / "now").touch()
+        self.pending_shots = getattr(self, "pending_shots", []) + [(label, time.time())]
+
+    def collect_shots(self):
+        """Names the frames larp wrote for each request, in order, and records them as artifacts."""
+        cap = getattr(self, "cap", None)
+        if not cap or not getattr(self, "pending_shots", None):
+            return
+        seen = getattr(self, "shots_seen", set())
+        new = sorted((p for p in cap.glob("frame-*.png") if p.name not in seen), key=lambda p: p.stat().st_mtime)
+        for p in new:
+            if not self.pending_shots:
+                break
+            label, _ = self.pending_shots.pop(0)
+            target = cap / f"{len(seen):02d}-{label}.png"
+            p.rename(target)
+            seen.add(target.name)
+            self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "shot", str(target), time.time()))
+            self.mark("shot", f"{label}: {target}")
+        self.shots_seen = seen
 
     def route_step(self, b):
         """Follows the beacon's `route`: marks each spot's stage, `route_done` at the end, a failure."""
@@ -366,6 +402,7 @@ class Watch:
         state = r.get("state")
         if r.get("spot") is not None:
             self.mark("spot", f"{r['spot']} {r.get('stage')} (lap {r.get('laps', 0)}, route {state})")
+            self.shot(f"{r['spot']}-{r.get('stage')}")
         else:
             self.mark("route", state)
         if r.get("stage") == "done":
