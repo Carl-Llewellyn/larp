@@ -37,3 +37,25 @@ retired objects off the main threads, core placement. Noted for later (user's de
 
 Correctness items found alongside (not perf): Darner's particle soft-edge fix (VIctory e29391f; check upstream),
 the two 1080 Ti Xid 13 hashes (`tools/linux/README.md`).
+
+## Mesh fast path: feasibility (2026-12-08)
+
+Our emulation (`crates/larp-gpu/src/mesh_emu.rs`, `crates/larp-shader/src/emit/mesh_emu.rs`): per mesh draw a
+`cs_6_6` writes indices, vertices and per-primitive values to a buffer, a barrier, then an unpack `vs_6_6` reads
+them by `SV_VertexID`. Same three dependent steps meshemu measured at 31-44% of GPU time on a GTX 1080.
+
+Survey of our translations (work/cache/shaders, 93,590 mesh-stage entries = programs x binding variants; random
+600 disassembled with dxc): 599 are `cs_6_6` with **no groupshared memory and no barrier**; all use wave ops.
+Of 150 broken down: 148 use only `WaveReadLaneFirst` (the translator's scalar registers, uniform per group),
+2 add `WaveActiveBallot` + one `WaveActiveOp`.
+
+So meshemu's condition holds for nearly all programs. Plan, in two steps, each measured with `measure`:
+1. **VS mode (meshemu v7)**: the compute pass writes only index words (vertex math dead, removed by the
+   compiler); the vertex shader is the mesh program itself, run for vertex `t` of group `G` from
+   `SV_VertexID = G * max_vertices + t`, `WaveReadLaneFirst(x)` lowered to `x` (uniform per group, and a
+   vertex wave mixes groups). Removes the vertex write + read back. Per program: fall back to today's path if
+   it has groupshared/barriers or ballot-class wave ops, or its outputs do not link.
+2. **Corner mode**: no compute pass; `DrawInstanced(3 * max_primitives, groups)`, each invocation runs the
+   program as lane `p` (index outputs only) then as lane `v` (vertex outputs only). One step per mesh dispatch;
+   repeats vertex math per corner, so measure against step 1.
+Check first: each program writes only vertex `t` / primitive `t` from thread `t` (store addresses).
