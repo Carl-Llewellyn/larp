@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// A mesh program lowered to compute ([`Shader::mesh_emu_translated`]).
     emu: OnceLock<Option<Translated>>,
+    /// Its index-only compute step ([`Shader::mesh_io_translated`]).
+    io: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,6 +117,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 emu: OnceLock::new(),
+                io: OnceLock::new(),
             })
         })
         .clone()
@@ -344,6 +347,45 @@ impl Shader {
     }
 }
 
+impl Shader {
+    /// The mesh program as the index-only compute step of the mesh vertex mode
+    /// (`larp_shader::emit::translate_mesh_index_only`): it writes index words and per-primitive
+    /// values, the vertices are the vertex program's. None for other stages and where it does not
+    /// translate so.
+    pub(crate) fn mesh_io_translated(&self) -> Option<&Translated> {
+        timed(&self.io, || {
+            if self.stage != "mesh" {
+                return None;
+            }
+            match translate_as(&self.container, Variant::MeshIo) {
+                Ok(t) if t.host.mesh_emu.is_some() => Some(t),
+                Ok(_) => None,
+                Err(e) => {
+                    tracing::debug!(hash = %self.hash, error = %e, "mesh vertex mode: no index-only compute step");
+                    None
+                }
+            }
+        })
+    }
+
+    /// The mesh program as the vertex program of its emulated draw for the pixel program
+    /// `ps_dxil` (`larp_shader::emit::translate_mesh_vertex`), laid out as `io`, its index-only
+    /// compute step. Made per pipeline (it depends on what the pixel program reads).
+    pub(crate) fn mesh_vertex_translated(&self, io: &Translated, ps_dxil: Option<&[u8]>) -> Result<Translated, String> {
+        let emu = io.host.mesh_emu.as_ref().ok_or("no layout")?;
+        let host = larp_shader::emit::translate_mesh_vertex(&self.container, emu, ps_dxil).map_err(|e| e.to_string())?;
+        Ok(Translated {
+            host,
+            used: io.used.clone(),
+            stores: io.stores,
+            stores_by_address: io.stores_by_address,
+            stores_images: io.stores_images,
+            threads: None,
+            replaced: false,
+        })
+    }
+}
+
 /// The time taken to have a shader's translation (or its quad mask
 /// variant's), in ns since the start: by the thread that made it (with the
 /// cache's read and the console program's parse; a variant's includes its
@@ -418,6 +460,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         emu: OnceLock::new(),
+        io: OnceLock::new(),
     }))
 }
 
@@ -446,6 +489,7 @@ enum Variant {
     Plain,
     QuadMasked,
     MeshEmu,
+    MeshIo,
 }
 
 /// [`translate`], or the mesh emulation variant (`Shader::mesh_emu_translated`).
@@ -461,6 +505,7 @@ fn translate_as(container: &[u8], variant: Variant) -> Result<Translated, String
     let host = match variant {
         Variant::QuadMasked => crate::shader_cache::host_shader_quad_masked(container)?,
         Variant::MeshEmu => crate::shader_cache::host_shader_mesh_emu(container)?,
+        Variant::MeshIo => crate::shader_cache::host_shader_mesh_io(container)?,
         Variant::Plain => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))

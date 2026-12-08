@@ -5144,13 +5144,28 @@ impl State {
 
     /// The draw step of an emulated mesh dispatch bound: the pixel stage's bindings, the
     /// output for the unpack vertex program, triangles.
-    fn emulated_draw(&mut self, list: &HostList, p: &HostPipeline, e: &crate::pipeline::host::MeshEmuPipe, b: &crate::mesh_emu::Buffers) -> bool {
+    fn emulated_draw(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        e: &crate::pipeline::host::MeshEmuPipe,
+        b: &crate::mesh_emu::Buffers,
+        base: u32,
+    ) -> bool {
         if !self.bind(list, p, false) {
             return false;
         }
         // SAFETY: an open list with the draw's root signature.
         unsafe {
             list.list.SetGraphicsRootShaderResourceView(e.draw_srv_param, b.output_gpu);
+            // the mesh vertex mode: the vertex program reads the group as the compute step does
+            if let Some(param) = e.draw_base_param {
+                let words = [base, 0, 0, 0];
+                list.list.SetGraphicsRoot32BitConstants(param, 4, words.as_ptr().cast(), 0);
+            }
+            if let Some(param) = e.draw_map_param {
+                list.list.SetGraphicsRootShaderResourceView(param, b.slot_map_gpu);
+            }
             list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
         self.targets_used(list);
@@ -5196,7 +5211,7 @@ impl State {
             // SAFETY: an open list with the compute step bound.
             unsafe { list.list.Dispatch(chunk, 1, 1) };
             b.before_draw(list);
-            let drew = self.emulated_draw(list, p, e, b);
+            let drew = self.emulated_draw(list, p, e, b, base);
             if drew {
                 // SAFETY: an open list with the draw step bound.
                 unsafe { list.list.DrawInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0) };
@@ -5271,7 +5286,7 @@ impl State {
             // SAFETY: an open list with the compute step bound; our arguments.
             unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, 0, None, 0) };
             b.before_draw(list);
-            ran = self.emulated_draw(list, p, e, b);
+            ran = self.emulated_draw(list, p, e, b, base);
             if ran {
                 // SAFETY: an open list with the draw step bound; our arguments.
                 unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, crate::mesh_emu::DRAW_ARGS_AT, None, 0) };

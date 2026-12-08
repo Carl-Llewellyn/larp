@@ -397,6 +397,11 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// The stage is a mesh program lowered to compute (`Shader::mesh_emu_translated`).
     pub(crate) emu: bool,
+    /// The stage is the index-only compute step of the mesh vertex mode (`Shader::mesh_io_translated`).
+    pub(crate) io: bool,
+    /// A translation of the stage's own, made for its pipeline: the mesh program as the vertex
+    /// program (`Shader::mesh_vertex_translated`).
+    pub(crate) own: Option<Arc<Translated>>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -549,6 +554,12 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
+        if let Some(t) = &self.own {
+            return t;
+        }
+        if self.io {
+            return self.shader.mesh_io_translated().expect("host pipelines are made from translated shaders");
+        }
         if self.emu {
             self.shader.mesh_emu_translated()
         } else if self.quad {
@@ -611,6 +622,10 @@ pub(crate) struct MeshEmuPipe {
     pub(crate) map_param: Option<u32>,
     /// The unpack draw's root parameter of the output, read as `t0`.
     pub(crate) draw_srv_param: u32,
+    /// Mesh vertex mode: the draw's group base constants (`b0`) and slot map (`t1`), which its
+    /// vertex program (the mesh program) reads as the compute step does.
+    pub(crate) draw_base_param: Option<u32>,
+    pub(crate) draw_map_param: Option<u32>,
 }
 
 /// Whether mesh pipelines are drawn by emulation (`crate::mesh_emu`): on hosts without mesh
@@ -1098,6 +1113,8 @@ fn stage_bindings(
         heap_structures: crate::shader_replace::heap_structures(&shader.hash),
         quad,
         emu: translated.host.mesh_emu.is_some(),
+        io: false,
+        own: None,
         plan: Plan::of(translated),
     };
     let dwords = t.user_data_dwords();
@@ -1227,6 +1244,11 @@ impl HostPipeline {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        if crate::perf_flags::mesh_fast()
+            && let Some(p) = Self::mesh_vertex_mode(shaders, ms, ps, g)
+        {
+            return Some(p);
+        }
         let Some(ms_t) = ms.mesh_emu_translated() else {
             return refuse("the mesh program does not translate to compute (mesh emulation)", shaders);
         };
@@ -1403,10 +1425,230 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
-            mesh_emu: Some(Box::new(MeshEmuPipe { cs, emu, uav_param, base_param, map_param, draw_srv_param })),
+            mesh_emu: Some(Box::new(MeshEmuPipe {
+                cs,
+                emu,
+                uav_param,
+                base_param,
+                map_param,
+                draw_srv_param,
+                draw_base_param: None,
+                draw_map_param: None,
+            })),
         })
     }
 }
+
+impl HostPipeline {
+    /// An emulated mesh pipeline in the mesh vertex mode (`LARP_MESH_FAST=1`): the mesh program's
+    /// index-only compute step (`Shader::mesh_io_translated`) writes index words and per-primitive
+    /// values, and the draw's vertex program is the mesh program itself
+    /// (`Shader::mesh_vertex_translated`), run once per primitive corner as that corner's vertex's
+    /// thread: no vertex goes through the buffer. None where the program does not translate so
+    /// (the caller then makes the plain emulated pipeline).
+    fn mesh_vertex_mode(
+        shaders: &[Arc<Shader>],
+        ms: &Arc<Shader>,
+        ps: Option<&Arc<Shader>>,
+        g: &GraphicsState,
+    ) -> Option<HostPipeline> {
+        let host = host()?;
+        let io_t = ms.mesh_io_translated()?;
+        let emu = io_t.host.mesh_emu.clone()?;
+        let ps_t = match ps {
+            Some(ps) => Some(ps.translated()?),
+            None => None,
+        };
+        let vs_t = match ms.mesh_vertex_translated(io_t, ps_t.map(|t| &t.host.dxil[..])) {
+            Ok(t) => Arc::new(t),
+            Err(e) => {
+                tracing::debug!(error = %e, ?shaders, "mesh vertex mode: not for this pipeline, the plain emulation draws it");
+                return None;
+            }
+        };
+        let vs_emu = vs_t.host.mesh_emu.clone()?;
+
+        // The compute half: the index-only step, the mesh stage's bindings, then ours.
+        let mut params = Vec::new();
+        let mut ranges = Vec::new();
+        let mut samplers = Vec::new();
+        let mut stage = stage_bindings(ms, io_t, D3D12_SHADER_VISIBILITY_ALL, false, &mut params, &mut ranges, &mut samplers)?;
+        stage.io = true;
+        let uav_param = params.len() as u32;
+        params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, D3D12_SHADER_VISIBILITY_ALL));
+        let group_root = |params: &mut Vec<D3D12_ROOT_PARAMETER1>, visibility, map_register| {
+            let base = params.len() as u32;
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: MESH_EMU_SPACE, Num32BitValues: 4 },
+                },
+                ShaderVisibility: visibility,
+            });
+            let map = params.len() as u32;
+            params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, map_register, visibility));
+            (Some(base), Some(map))
+        };
+        let (base_param, map_param) =
+            if emu.reads_group_id { group_root(&mut params, D3D12_SHADER_VISIBILITY_ALL, 0) } else { (None, None) };
+        let (cs_root, mut cs_blob) = match root_signature(&host.device, &params, &samplers, true) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "mesh vertex mode: compute root signature refused");
+                return None;
+            }
+        };
+        cs_blob.extend(super::samplers::places(&host.device, &io_t.host.static_samplers));
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: io_t.host.dxil.as_ptr().cast(), BytecodeLength: io_t.host.dxil.len() },
+            ..Default::default()
+        };
+        let name = super::blobs::name("compute", &cs_blob, &[&io_t.host.dxil], "mesh vertex mode");
+        let made = super::blobs::pipeline(
+            &name,
+            "compute",
+            // SAFETY: the description points at live data; the cached blob outlives the call.
+            |cached| unsafe { host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c)) },
+        );
+        let cs_pso = match made {
+            Ok(pso) => pso,
+            Err(_) if super::blobs::passed_over() => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "mesh vertex mode: compute pipeline refused");
+                host.log_messages();
+                return None;
+            }
+        };
+        crate::host::name(&cs_pso, || format!("mesh vertex mode {shaders:?}"));
+        let cs = HostPipeline {
+            compute: true,
+            mesh: false,
+            pso: cs_pso,
+            root: cs_root,
+            stages: vec![stage],
+            name: format!("{shaders:?} (mesh vertex mode)"),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+            card_name: std::sync::OnceLock::new(),
+            mesh_emu: None,
+        };
+
+        // The draw: the mesh program as the vertex program, the title's pixel program.
+        let mut params = Vec::new();
+        let mut ranges = Vec::new();
+        let mut samplers = Vec::new();
+        let mut stages = Vec::new();
+        let mut vs_stage = stage_bindings(ms, &vs_t, D3D12_SHADER_VISIBILITY_VERTEX, false, &mut params, &mut ranges, &mut samplers)?;
+        vs_stage.own = Some(vs_t.clone());
+        stages.push(vs_stage);
+        if let (Some(ps), Some(ps_t)) = (ps, ps_t) {
+            stages.push(stage_bindings(ps, ps_t, D3D12_SHADER_VISIBILITY_PIXEL, false, &mut params, &mut ranges, &mut samplers)?);
+        }
+        let draw_srv_param = params.len() as u32;
+        params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX));
+        let (draw_base_param, draw_map_param) = if vs_emu.reads_group_id {
+            group_root(&mut params, D3D12_SHADER_VISIBILITY_VERTEX, 1)
+        } else {
+            (None, None)
+        };
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, false) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "mesh vertex mode: draw root signature refused");
+                return None;
+            }
+        };
+        root_blob.extend(super::samplers::places(&host.device, &vs_t.host.static_samplers));
+        if let Some(t) = ps_t {
+            root_blob.extend(super::samplers::places(&host.device, &t.host.static_samplers));
+        }
+        let depth_bounds = g.depth_bounds && host.depth_bounds();
+        let ps_code = ps_t.map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: t.host.dxil.as_ptr().cast(),
+            BytecodeLength: t.host.dxil.len(),
+        });
+        let vs_code = D3D12_SHADER_BYTECODE { pShaderBytecode: vs_t.host.dxil.as_ptr().cast(), BytecodeLength: vs_t.host.dxil.len() };
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: vs_code,
+            PS: ps_code,
+            BlendState: host_blend(&g.blend, &g.targets),
+            SampleMask: g.sample_mask,
+            RasterizerState: g.rasterizer,
+            DepthStencilState: g.depth,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: g.targets.NumRenderTargets,
+            RTVFormats: g.targets.RTFormats,
+            DSVFormat: g.depth_format,
+            SampleDesc: g.samples,
+            ..Default::default()
+        };
+        let state = g.describe();
+        let name = super::blobs::name("graphics mesh vertex mode", &root_blob, &[&vs_t.host.dxil, &code_bytes(&ps_code)], &state);
+        let made = if depth_bounds {
+            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        } else {
+            super::blobs::pipeline(
+                &name,
+                "graphics",
+                // SAFETY: the description points at live data; the cached blob outlives the call.
+                |cached| unsafe { host.device.CreateGraphicsPipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c)) },
+            )
+        };
+        let pso = match made {
+            Ok(pso) => pso,
+            Err(_) if super::blobs::passed_over() => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "mesh vertex mode: draw pipeline refused");
+                host.log_messages();
+                return None;
+            }
+        };
+        if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+            let _ = std::fs::write(std::path::PathBuf::from(dir).join(format!("{}.mesh-vs.dxil", ms.hash)), &vs_t.host.dxil);
+        }
+        tracing::trace!(?shaders, group_bytes = emu.group_bytes(), "host pipeline: made (mesh vertex mode)");
+        crate::host::name(&pso, || format!("{shaders:?} (mesh vertex mode)"));
+        MESH_VERTEX_MODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(HostPipeline {
+            compute: false,
+            mesh: true,
+            pso,
+            root,
+            stages,
+            name: format!("{shaders:?}"),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            state,
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
+            quad_stage: false,
+            card_name: std::sync::OnceLock::new(),
+            mesh_emu: Some(Box::new(MeshEmuPipe {
+                cs,
+                emu,
+                uav_param,
+                base_param,
+                map_param,
+                draw_srv_param,
+                draw_base_param,
+                draw_map_param,
+            })),
+        })
+    }
+}
+
+/// Mesh pipelines made in the mesh vertex mode since the start.
+pub(crate) static MESH_VERTEX_MODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a
 /// description or a stream gives it at creation (`pipeline::blobs`).
