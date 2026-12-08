@@ -30,6 +30,7 @@ MIN_FREE_GB = 20  # under this much free disk the daemon starts no job
 DB = BENCH / "bench.db"
 STATUS = BENCH / "status.json"
 RUN_SH = SRC / "tools/linux/run.sh"
+TRACY_BUILD = ROOT / "tools-src/tracy/build"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS setups(id INTEGER PRIMARY KEY, key TEXT UNIQUE, runner TEXT, build TEXT, exe_sha256 TEXT,
@@ -279,11 +280,20 @@ class Watch:
         env["LARP_BEACON"] = winpath(self.beacon)
         env["LARP_INPUT_CONTROL"] = winpath(self.control)
         env.setdefault("LARP_ROUTE", "watch")  # the control gate in the beacon, on every run
+        if self.kind == "replay":
+            # A recorded route (work/bench/record-prison.sh) played from the control anchor; the run holds
+            # until its last step has played (+3 s).
+            script = Path(self.p.get("script") or BENCH / "prison-replay.txt")
+            env["LARP_INPUT_SCRIPT"] = winpath(script)
+            self.replay_len = replay_length(script)
+            self.p["hold"] = self.replay_len + 3
+            self.mark("replay", f"{script.name}: {self.replay_len:.1f} s from the anchor")
         # Frames on demand (a file named `now`): proof of the game's state at each change of it.
         self.cap = BENCH / f"cap-{self.run}"
         self.cap.mkdir(exist_ok=True)
         env["LARP_CAPTURE"] = winpath(self.cap)
-        env["LARP_CAPTURE_FRAME_ONLY"] = "1"
+        if not self.p.get("dumps"):  # dumps: each shot also writes the frame's ops and targets (a diag build)
+            env["LARP_CAPTURE_FRAME_ONLY"] = "1"
         if env.get("LARP_ROUTE") != "watch":
             self.go_file = BENCH / f"go-{self.run}"
             env["LARP_ROUTE_GO"] = winpath(self.go_file)
@@ -389,8 +399,8 @@ class Watch:
             return
         seen = getattr(self, "shots_seen", set())
         def asked(p):  # larp also saves every power-of-two frame; those are not answers to `now`
-            n = p.stem.split("-")[1]
-            return n.isdigit() and int(n) & (int(n) - 1) != 0
+            n = p.stem.split("-")[1]  # frame-<n>.png only: a full dump's targets are frame-<n>-<i>-....png
+            return re.fullmatch(r"frame-\d+", p.stem) and int(n) & (int(n) - 1) != 0
         new = sorted((p for p in cap.glob("frame-*.png") if p.name not in seen and asked(p)
                       and p.stat().st_mtime >= self.pending_shots[0][1] - 1), key=lambda p: p.stat().st_mtime)
         for p in new:
@@ -398,6 +408,13 @@ class Watch:
                 break
             label, _ = self.pending_shots.pop(0)
             target = cap / f"{len(seen):02d}-{label}.png"
+            ops = p.with_name(p.stem + "-ops.txt")
+            if self.p.get("dumps") and ops.exists():
+                # the frame's ops (a dump: LARP_CAPTURE_FRAME_ONLY off), for framereport.py --ops
+                d = WORK / "profiles" / f"ops-run{self.run}"
+                d.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ops, d / f"frame-{label}-ops.txt")
+                self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "ops", str(d / f"frame-{label}-ops.txt"), time.time()))
             p.rename(target)
             seen.add(target.name)
             self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "shot", str(target), time.time()))
@@ -533,9 +550,61 @@ class Watch:
                 self.turn_step = step
                 self.send(["stick l 1 0", "stick l 0 0"][step])
 
+    def replay_step(self):
+        """A replay: Tracy from the moment the control gate is open (so the anchor's c0 is in the capture),
+        for the whole replay; and frames (`shots`: seconds from the anchor) along it."""
+        if self.kind != "replay" or not self.state:
+            return
+        gate = (self.state.get("route") or {}).get("control") or {}
+        if self.p.get("tracy") and gate.get("ok") and not getattr(self, "tracy_proc", None):
+            out = WORK / "profiles" / f"tracy-run{self.run}.tracy"
+            out.parent.mkdir(exist_ok=True)
+            secs = int(getattr(self, "replay_len", 60)) + 10
+            self.tracy_out = out
+            self.tracy_proc = subprocess.Popen(
+                [str(TRACY_BUILD / "capture/tracy-capture"), "-a", "127.0.0.1", "-o", str(out), "-f", "-s", str(secs)],
+                stdout=open(out.with_suffix(".capture.log"), "w"), stderr=subprocess.STDOUT)
+            self.mark("tracy", f"capture {secs} s to {out.name}")
+        since = getattr(self, "control_since", None)
+        if since is None:
+            return
+        done = getattr(self, "replay_shots", set())
+        for at in self.p.get("shots", []):
+            if at not in done and time.time() - since >= at:
+                done.add(at)
+                self.shot(f"c{at:02d}")
+        self.replay_shots = done
+
+    def replay_finish(self):
+        """After a replay with Tracy: the capture's end, and its exports for tools/bench/framereport.py."""
+        proc = getattr(self, "tracy_proc", None)
+        if not proc:
+            return
+        try:
+            proc.wait(120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        out = self.tracy_out
+        if not out.exists():
+            self.mark("tracy", "no capture written")
+            return
+        exe = str(TRACY_BUILD / "csvexport/tracy-csvexport")
+        for suffix, flags in ((".events.csv", ["-u", "-p"]), (".gpu.csv", ["-g"]), (".self.csv", ["-e"])):
+            with open(out.with_suffix(suffix), "w") as f:
+                subprocess.run([exe, *flags, str(out)], stdout=f, stderr=subprocess.DEVNULL, check=False)
+            self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "tracy" + suffix, str(out.with_suffix(suffix)), time.time()))
+        base = out.with_suffix("")
+        ops = WORK / "profiles" / f"ops-run{self.run}"
+        with open(base.with_suffix(".report.txt"), "w") as f:
+            subprocess.run([sys.executable, str(Path(__file__).with_name("framereport.py")), str(base),
+                            *(["--ops", str(ops)] if ops.is_dir() else [])], stdout=f, stderr=subprocess.STDOUT, check=False)
+        self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "report", str(base.with_suffix(".report.txt")), time.time()))
+        self.mark("tracy", f"exported {out.name}; report {base.with_suffix('.report.txt').name}")
+
     def drive(self):
         """Input the run's kind asks for, decided from the beacon's state only."""
         self.control_step()
+        self.replay_step()
         if self.p.get("drive") != "enter_game" or not self.state:
             return
         b = self.state
@@ -660,6 +729,7 @@ class Watch:
         self.mark("stopping", reason)
         self.stop()
         self.read_log()
+        self.replay_finish()
         code = self.proc.returncode
         status = ("ok" if reason.startswith("reached") else "stopped" if reason == "stopped by request"
                   else "crashed" if not stopped_by_us else "failed")
@@ -706,7 +776,25 @@ KINDS = {
     # then the spot's hold, measured); the run ends when the last is held. Spots from LARP_ROUTE_SPOTS.
     "route": {"until": "route_done", "drive": "enter_game", "timeout": 3600, "env": {"LARP_ROUTE": "spots"}},
     "drops": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600, "profile": "diag"},  # stays up for driving it by hand/keys; ends at timeout
+    # A recorded keyboard-and-mouse route played from the control anchor (`script`, default
+    # work/bench/prison-replay.txt); `tracy` captures it (a tracy profile), `shots` takes frames at those
+    # seconds from the anchor. The hold is the script's length + 3 s.
+    "replay": {"until": "in_control", "drive": "enter_game", "timeout": 3600, "keyboard": True,
+               "env": {"LARP_RT_FALLBACK": "no-bvh"}},
 }
+
+
+def replay_length(script):
+    """Seconds from the anchor to a replay script's last `c<seconds>` step."""
+    last = 0.0
+    for line in Path(script).read_text().splitlines():
+        word = line.split("#")[0].split()[:1]
+        if word and word[0].startswith("c"):
+            try:
+                last = max(last, float(word[0][1:]))
+            except ValueError:
+                pass
+    return last
 
 
 def cmd_enqueue(a):
@@ -723,6 +811,17 @@ def cmd_enqueue(a):
         p["hold"] = a.hold
     if a.turn:
         p["turn"] = True
+    if a.tracy:
+        p["tracy"] = True
+    if a.card_times or a.tracy:  # per-pipeline GPU timestamps: the GPU zones Tracy shows (all of them)
+        env.setdefault("LARP_CARD_TIMES", "1")
+        env.setdefault("LARP_CARD_TIMES_TOP", "5000")
+    if a.shots:
+        p["shots"] = [int(x) for x in a.shots.split(",")]
+    if a.script:
+        p["script"] = a.script
+    if a.dumps:
+        p["dumps"] = True
     for _ in range(a.count):
         jid = c.execute("INSERT INTO jobs(kind,params,status,created) VALUES(?,?,?,?)",
                         (a.kind, json.dumps(p), "queued", time.time())).lastrowid
@@ -880,6 +979,11 @@ def main():
     e.add_argument("--front-wait", type=int, help="press A after this many seconds in the front end even while pipelines are made"); e.add_argument("--count", type=int, default=1)
     e.add_argument("--hold", type=int, help="seconds to stay at the goal phase (default per kind)")
     e.add_argument("--turn", action="store_true", help="once controllable, walk right (pad D) and stop, every 3 s")
+    e.add_argument("--tracy", action="store_true", help="replay: capture it with Tracy (use a tracy profile build)")
+    e.add_argument("--shots", help="replay: frames at these seconds from the anchor, e.g. 5,15,25")
+    e.add_argument("--card-times", action="store_true", help="LARP_CARD_TIMES=1 (on by itself with --tracy)")
+    e.add_argument("--dumps", action="store_true", help="replay: each shot is a full dump (ops, targets; a diag build)")
+    e.add_argument("--script", help="replay: the script (default work/bench/prison-replay.txt)")
     e.add_argument("--env", action="append", default=[], help="NAME=VALUE for the run"); e.add_argument("args", nargs="*")
     sp.add_parser("daemon"); sp.add_parser("status")
     r = sp.add_parser("runs"); r.add_argument("-n", type=int, default=20)
