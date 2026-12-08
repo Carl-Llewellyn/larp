@@ -97,3 +97,5 @@ Check first: each program writes only vertex `t` / primitive `t` from thread `t`
   dispatches: run consecutive mesh draws' compute steps back to back behind one barrier (needs the compute steps'
   bindings captured per draw and their inputs unchanged by the draws they are moved ahead of), or the VS fast path
   for mesh shaders whose outputs are per-vertex only (no compute step at all).
+- `RADV_PERFTEST=pswave32` is **not usable**: the loading screen renders as white smears (run 192, frame 4096 vs run
+  191). The translated pixel shaders assume 64-lane waves, as the compute ones do (cswave32). Dropped.
