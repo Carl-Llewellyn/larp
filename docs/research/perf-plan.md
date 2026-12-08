@@ -91,3 +91,9 @@ Check first: each program writes only vertex `t` / primitive `t` from thread `t`
 - Per-list output slices are slower (more VRAM, cache misses); at 256 MiB per list they exhausted the 8 GB card
   and Hyprland aborted (runs 184/186/188). Ring modes stay off; branch perf/mesh-ring kept for reference only.
 - Moving the layer's copies off SDMA does not recover the ~6 ms/frame of graphics idle behind copy waits.
+- Card zone "mesh <hash>" is the expansion **compute** step alone (bound as compute, named by its pipeline); the
+  expansion draw is marked by its targets and sits in "draws". So ~23 ms/frame is ~3,900 dispatches at a per-dispatch
+  floor (most < 10 us: launch + the compute<->draw wait each needs), independent of barrier kind. The cure is fewer
+  dispatches: run consecutive mesh draws' compute steps back to back behind one barrier (needs the compute steps'
+  bindings captured per draw and their inputs unchanged by the draws they are moved ahead of), or the VS fast path
+  for mesh shaders whose outputs are per-vertex only (no compute step at all).
