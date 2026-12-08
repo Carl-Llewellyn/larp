@@ -74,3 +74,20 @@ Check first: each program writes only vertex `t` / primitive `t` from thread `t`
 - CPU (1080 Ti run, perf): title-main ~83% busy incl. ~20% larp audio decode; vkd3d_queue 30% in clock_gettime
   (NVIDIA spin); NVIDIA loader thread recompiles pipelines created "with blob" (150 s for 32k). GPU-bound overall.
 - Tools: tools/bench/cpuprof.py (perf by function: game via IDA list, larp via PDB), cardtimes.py, survey.py.
+
+### A/B results, 5700 XT, busy spots (street / towers / overpass / underpass, mean fps over 40 s holds)
+
+| arm | runs | street | towers | overpass | underpass |
+|---|---|---|---|---|---|
+| baseline (gate2) | 183, 185 | 6.40, 6.60 | 7.75, 7.85 | 4.95, 4.95 | 7.74, 8.27 |
+| LARP_MESH_RING=3 (shared buffer, stage barriers only) | 187 | 6.67 | 7.52 | 4.92 | 8.48 |
+| LARP_MESH_RING=1, 16 MiB per list | 189 | 5.45 | 7.34 | 4.40 | 6.81 |
+| LARP_COPY_QUEUE=compute | 190 | 5.45 | 7.20 | 4.72 | 7.86 |
+| LARP_COPY_QUEUE=direct | 191 | 6.35 | 7.43 | 4.82 | 7.77 |
+
+- Narrower barriers around the emulated mesh expansion change nothing (mode 3 = baseline): the 23-26 ms of mesh
+  time is the expansion work and the ~3,900 dispatches themselves, not the ALL_COMMANDS drains. Next lever there is
+  fewer, larger dispatches (batch draws sharing a pipeline) or a cheaper expansion shader.
+- Per-list output slices are slower (more VRAM, cache misses); at 256 MiB per list they exhausted the 8 GB card
+  and Hyprland aborted (runs 184/186/188). Ring modes stay off; branch perf/mesh-ring kept for reference only.
+- Moving the layer's copies off SDMA does not recover the ~6 ms/frame of graphics idle behind copy waits.
