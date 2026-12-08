@@ -99,3 +99,7 @@ Check first: each program writes only vertex `t` / primitive `t` from thread `t`
   for mesh shaders whose outputs are per-vertex only (no compute step at all).
 - `RADV_PERFTEST=pswave32` is **not usable**: the loading screen renders as white smears (run 192, frame 4096 vs run
   191). The translated pixel shaders assume 64-lane waves, as the compute ones do (cswave32). Dropped.
+- 1080 Ti run 193 (route spots + walk, VKD3D_CONFIG=breadcrumbs): Xid 13 TEX LAYOUT again at 05:48:17, about 20 s into
+  the first spot's hold, then VK_ERROR_DEVICE_LOST. vkd3d-proton printed **no breadcrumb dump** (no
+  `breadcrumb_tracer` lines) on NVIDIA 580; the shader is still unnamed. Next: larp's own DRED-style notes
+  (diagnostics `note_op` with device-removed data on) or `LARP_LEAVE_OUT` bisection by pipeline at the street spot.
