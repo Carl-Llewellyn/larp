@@ -280,6 +280,11 @@ class Watch:
         env["LARP_BEACON"] = winpath(self.beacon)
         env["LARP_INPUT_CONTROL"] = winpath(self.control)
         env.setdefault("LARP_ROUTE", "watch")  # the control gate in the beacon, on every run
+        if self.p.get("rgp_at") is not None:
+            self.rgp_trigger = BENCH / f"rgp-trigger-{self.run}"
+            self.rgp_trigger.unlink(missing_ok=True)
+            env["MESA_VK_TRACE"] = "rgp"
+            env["MESA_VK_TRACE_TRIGGER"] = str(self.rgp_trigger)
         if self.kind == "replay":
             # A recorded route (work/bench/record-prison.sh) played from the control anchor; the run holds
             # until its last step has played (+3 s).
@@ -568,6 +573,14 @@ class Watch:
         since = getattr(self, "control_since", None)
         if since is None:
             return
+        if self.p.get("rgp_at") is not None and not getattr(self, "rgp_touched", False) \
+                and time.time() - since >= float(self.p["rgp_at"]):
+            # RADV's trace trigger (MESA_VK_TRACE=rgp): the next present starts a one-frame thread trace,
+            # written to /tmp/<exe>_<date>.rgp
+            Path(self.rgp_trigger).touch()
+            self.rgp_touched = True
+            self.mark("rgp", f"trace triggered at c{self.p['rgp_at']}")
+            self.shot(f"rgp-c{self.p['rgp_at']}")
         done = getattr(self, "replay_shots", set())
         for at in self.p.get("shots", []):
             if at not in done and time.time() - since >= at:
@@ -576,7 +589,17 @@ class Watch:
         self.replay_shots = done
 
     def replay_finish(self):
-        """After a replay with Tracy: the capture's end, and its exports for tools/bench/framereport.py."""
+        """After a replay with Tracy: the capture's end, and its exports for tools/bench/framereport.py.
+        With an RGP trace: the .rgp RADV wrote, moved to work/profiles."""
+        if self.p.get("rgp_at") is not None:
+            made = sorted((p for p in Path("/tmp").glob("*.rgp") if p.stat().st_mtime >= self.t0), key=lambda p: p.stat().st_mtime)
+            for i, p in enumerate(made):
+                out = WORK / "profiles" / f"rgp-run{self.run}{'-' + str(i) if i else ''}.rgp"
+                shutil.move(str(p), out)
+                self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "rgp", str(out), time.time()))
+                self.mark("rgp", f"{out.name} ({out.stat().st_size >> 20} MB)")
+            if not made:
+                self.mark("rgp", "no .rgp written")
         proc = getattr(self, "tracy_proc", None)
         if not proc:
             return
@@ -822,6 +845,8 @@ def cmd_enqueue(a):
         p["script"] = a.script
     if a.dumps:
         p["dumps"] = True
+    if a.rgp_at is not None:
+        p["rgp_at"] = a.rgp_at
     for _ in range(a.count):
         jid = c.execute("INSERT INTO jobs(kind,params,status,created) VALUES(?,?,?,?)",
                         (a.kind, json.dumps(p), "queued", time.time())).lastrowid
@@ -982,6 +1007,7 @@ def main():
     e.add_argument("--tracy", action="store_true", help="replay: capture it with Tracy (use a tracy profile build)")
     e.add_argument("--shots", help="replay: frames at these seconds from the anchor, e.g. 5,15,25")
     e.add_argument("--card-times", action="store_true", help="LARP_CARD_TIMES=1 (on by itself with --tracy)")
+    e.add_argument("--rgp-at", type=float, help="replay: one RGP thread trace (RADV) of the frame at this second")
     e.add_argument("--dumps", action="store_true", help="replay: each shot is a full dump (ops, targets; a diag build)")
     e.add_argument("--script", help="replay: the script (default work/bench/prison-replay.txt)")
     e.add_argument("--env", action="append", default=[], help="NAME=VALUE for the run"); e.add_argument("args", nargs="*")
