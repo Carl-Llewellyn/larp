@@ -367,6 +367,32 @@ pub fn translate_mesh_emulated(container: &[u8]) -> Result<HostShader, ShaderErr
     lower::with_mesh_emulation(|| translate(container))
 }
 
+/// [`translate_mesh_emulated`] writing only index words and per-primitive values: the
+/// vertices are the vertex program's ([`translate_mesh_vertex`]). Same buffer layout
+/// ([`HostShader::mesh_emu`]); the vertex records are left unwritten.
+pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_emulation(|| lower::with_mesh_index_only(|| translate(container)))
+}
+
+/// The mesh program of `container` as the `vs_6_6` of its emulated draw, in place of
+/// [`unpack_vertex_shader`]: `SV_VertexID` names the group, primitive and corner as there; the
+/// corner's vertex comes from the index word [`translate_mesh_index_only`]'s compute step
+/// wrote at `t0` (`emu`'s layout), and the program runs as that vertex's thread, its vertex
+/// written straight to the outputs `ps_dxil` reads. Per-primitive values are read from the
+/// buffer. The group base is `b0` and an indirect draw's slot map `t1` (both in
+/// `mesh_emu::MESH_EMU_SPACE`). Refused (use the unpack program) where the program needs
+/// other lanes, barriers or shared memory, writes memory, or an input reads another corner.
+pub fn translate_mesh_vertex(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
+    let shader = lower::with_mesh_emulation(|| lower::with_mesh_vertex(plan, || translate(container)))?;
+    // the same program, so the same layout as the compute step's
+    match &shader.mesh_emu {
+        Some(m) if m.max_vertices == emu.max_vertices && m.max_primitives == emu.max_primitives
+            && m.vertex_dwords == emu.vertex_dwords && m.prim_dwords == emu.prim_dwords => Ok(shader),
+        _ => Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode: a layout other than the compute step's" }),
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

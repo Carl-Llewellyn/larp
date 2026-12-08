@@ -105,7 +105,7 @@ impl MeshEmu {
 }
 
 #[derive(Clone, Copy)]
-enum OutputSource {
+pub(super) enum OutputSource {
     Vertex { dword_offset: u32, avail_cols: u8 },
     Prim { dword_offset: u32, avail_cols: u8 },
     Zero,
@@ -117,9 +117,20 @@ enum OutputSource {
     Corner { k: u32, dword_offset: u32, avail_cols: u8 },
 }
 
-struct UnpackOutput {
-    sig: SigElement,
-    src: OutputSource,
+pub(super) struct UnpackOutput {
+    pub(super) sig: SigElement,
+    pub(super) src: OutputSource,
+}
+
+/// The outputs a mesh program run as the vertex program ([`super::translate_mesh_vertex`])
+/// writes for `ps_dxil`: as the unpack program's ([`unpack_vertex_shader`]), refused where an
+/// input reads another corner's vertex (only the buffer has it).
+pub(super) fn vertex_plan(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<UnpackOutput>, ShaderError> {
+    let plan = build_output_plan(emu, ps_dxil)?;
+    if plan.iter().any(|o| matches!(o.src, OutputSource::Corner { .. })) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode: an input reads another corner" });
+    }
+    Ok(plan)
 }
 
 /// Generates a `vs_6_6` DXIL container that unpacks `emu`'s raw buffer (`t0,
@@ -719,6 +730,65 @@ pub(super) fn psv_input_interps(psv: &[u8]) -> Vec<(u32, u8, u8, u8)> {
 
 #[cfg(test)]
 mod corpus {
+    /// `LARP_MESH_CORPUS=<dir of *.mesh.cdxil> [LARP_MESH_OUT=<dir>] cargo test -p larp-shader
+    /// mesh_vs_corpus -- --ignored --nocapture`: each mesh container as the index-only compute
+    /// step and as the vertex program of its draw (no pixel program: the position only), both
+    /// checked by the DXIL validator when it loads; refusals and failures counted by reason.
+    #[test]
+    #[ignore]
+    fn mesh_vs_corpus() {
+        let Some(dir) = std::env::var_os("LARP_MESH_CORPUS") else { return };
+        let out = std::env::var_os("LARP_MESH_OUT").map(std::path::PathBuf::from);
+        let mut v = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()).ok();
+        println!("validator: {}", if v.is_some() { "loaded" } else { "NOT loaded" });
+        let mut reasons = std::collections::BTreeMap::<String, u32>::new();
+        let (mut ok, mut all) = (0, 0);
+        let mut paths: Vec<_> = std::fs::read_dir(dir).expect("corpus").map(|e| e.expect("entry").path()).collect();
+        paths.sort();
+        for path in paths {
+            if !path.to_string_lossy().ends_with(".mesh.cdxil") {
+                continue;
+            }
+            all += 1;
+            let bytes = std::fs::read(&path).expect("read");
+            let stem = path.file_name().unwrap().to_string_lossy().replace(".mesh.cdxil", "");
+            let mut note = |r: String| *reasons.entry(r).or_default() += 1;
+            let cs = match super::super::translate_mesh_index_only(&bytes) {
+                Ok(h) => h,
+                Err(e) => { note(format!("index only: {e}")); continue; }
+            };
+            let Some(emu) = &cs.mesh_emu else { note("no layout".into()); continue };
+            let vs = match super::super::translate_mesh_vertex(&bytes, emu, None) {
+                Ok(h) => h,
+                Err(e) => { note(format!("vertex: {e}")); continue; }
+            };
+            if let Some(v) = v.as_mut() {
+                let mut c = cs.dxil.clone();
+                if let Err(e) = v.validate(&mut c) {
+                    note(format!("index only invalid: {}", e.lines().next().unwrap_or("")));
+                    continue;
+                }
+                let mut d = vs.dxil.clone();
+                if let Err(e) = v.validate(&mut d) {
+                    note(format!("vertex invalid: {}", e.lines().take(2).collect::<Vec<_>>().join(" | ")));
+                    if let Some(o) = &out {
+                        std::fs::write(o.join(format!("{stem}.bad.vs.dxil")), &vs.dxil).unwrap();
+                    }
+                    continue;
+                }
+            }
+            ok += 1;
+            if let Some(o) = &out {
+                std::fs::write(o.join(format!("{stem}.io.cs.dxil")), &cs.dxil).unwrap();
+                std::fs::write(o.join(format!("{stem}.mvs.dxil")), &vs.dxil).unwrap();
+            }
+        }
+        println!("mesh vertex mode: {ok} of {all}");
+        for (r, n) in &reasons {
+            println!("  {n:6}  {r}");
+        }
+    }
+
     /// `LARP_MESH_CORPUS=<dir of *.mesh.cdxil> LARP_MESH_OUT=<dir> cargo test -p larp-shader
     /// mesh_emu_corpus -- --ignored --nocapture`: each mesh container translated by emulation,
     /// its compute program and unpack vertex program (no pixel program) written for `dxv`, and
