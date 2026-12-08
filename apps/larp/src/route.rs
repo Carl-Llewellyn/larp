@@ -91,6 +91,65 @@ natives! {
     SET_WEATHER_TYPE = "SET_WEATHER_TYPE", 0x01F6_A4A5_A6E8_B0E5, 0x3E9_20D0;
     REQUEST_COLLISION_AT_COORD = "REQUEST_COLLISION_AT_COORD", 0x9D5F_CC36_F5C8_DF0E, 0x446_9E80;
     SET_MAX_WANTED_LEVEL = "SET_MAX_WANTED_LEVEL", 0x11DC_91E6_D75B_42D3, 0x3E9_0B70;
+    // The control gate's (ids and offsets from openrage's handler table, each checked in
+    // 1.0.2.1's live image).
+    PLAYER_ID = "PLAYER_ID", 0xBE0F_39BF_DF49_C015, 0x22D_3120;
+    IS_PLAYER_CONTROL_ON = "IS_PLAYER_CONTROL_ON", 0xBF30_72E0_CFFA_E89E, 0x450_3000;
+    IS_PLAYER_PLAYING = "IS_PLAYER_PLAYING", 0x9355_1A73_4004_CA67, 0x450_3310;
+    IS_GAMEPLAY_CAM_RENDERING = "IS_GAMEPLAY_CAM_RENDERING", 0xB7CB_1BED_799F_158E, 0x3CD_4260;
+    IS_SCREEN_FADED_IN = "IS_SCREEN_FADED_IN", 0x0430_B50D_C806_5BD9, 0x3CD_48C0;
+    GET_IS_LOADING_SCREEN_ACTIVE = "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040;
+    IS_PLAYER_SWITCH_IN_PROGRESS = "IS_PLAYER_SWITCH_IN_PROGRESS", 0xAD68_86E2_12DF_34E0, 0x445_FE00;
+}
+
+/// What the game's own scripts say about control, as bits: 1 player control on, 2 player
+/// playing, 4 the gameplay camera rendering (not a cutscene's or a scripted one), 8 the screen
+/// faded in, 16 no loading screen, 32 no player switch. All six: the player can play.
+const CONTROL_ALL: u8 = 63;
+/// How long all six must hold before the gate opens.
+const CONTROL_STABLE: Duration = Duration::from_secs(5);
+/// (bits, since when they have all held).
+static CONTROL: Mutex<(u8, Option<Instant>)> = Mutex::new((0, None));
+
+fn control_bits() -> Step<u8> {
+    let truth = |n: Native, args: &[u64]| -> Step<bool> { Ok(call(n, args)?[0] & 0xff != 0) };
+    let me = call(PLAYER_ID, &[])?[0] & 0xffff_ffff;
+    let mut bits = 0;
+    bits |= truth(IS_PLAYER_CONTROL_ON, &[me])? as u8;
+    bits |= (truth(IS_PLAYER_PLAYING, &[me])? as u8) << 1;
+    bits |= (truth(IS_GAMEPLAY_CAM_RENDERING, &[])? as u8) << 2;
+    bits |= (truth(IS_SCREEN_FADED_IN, &[])? as u8) << 3;
+    bits |= (!truth(GET_IS_LOADING_SCREEN_ACTIVE, &[])? as u8) << 4;
+    bits |= (!truth(IS_PLAYER_SWITCH_IN_PROGRESS, &[])? as u8) << 5;
+    Ok(bits)
+}
+
+/// Reads the gate (each script frame the route steps in) and keeps its state for the beacon.
+fn update_control() -> Step<()> {
+    let bits = control_bits()?;
+    let mut c = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    if bits != c.0 {
+        tracing::info!(bits = format!("{bits:#08b}"), "bench route: control state");
+    }
+    c.1 = if bits == CONTROL_ALL { c.1.or(Some(Instant::now())) } else { None };
+    c.0 = bits;
+    Ok(())
+}
+
+/// The player has been controllable (all six) for [`CONTROL_STABLE`].
+fn controllable() -> bool {
+    let c = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    c.1.is_some_and(|t| t.elapsed() >= CONTROL_STABLE)
+}
+
+fn control_json() -> String {
+    let c = *CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    format!(
+        "{{\"bits\":{},\"ok\":{},\"for\":{:.1}}}",
+        c.0,
+        c.0 == CONTROL_ALL,
+        c.1.map_or(0.0, |t| t.elapsed().as_secs_f32())
+    )
 }
 
 /// PLAYER_PED_ID's handler's first 14 bytes (`push rsi; push rdi; push rbx;
@@ -885,10 +944,13 @@ impl Driver {
     }
 
     fn step(&mut self) -> Step<()> {
+        update_control()?;
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
             Phase::WaitPlayer => {
-                if bench::go_given() && player()?.valid() {
+                if self.route == Route::Watch {
+                    Phase::WaitPlayer
+                } else if bench::go_given() && controllable() && player()?.valid() {
                     tracing::info!(
                         route = self.route.name(),
                         "bench route: the player is in the world; setup starts in {} s",
@@ -1076,6 +1138,7 @@ impl Driver {
                 Phase::DriveGround(Instant::now())
             }
             Route::Spots => go_to_spot(0)?,
+            Route::Watch => Phase::WaitPlayer,
         })
     }
 }
@@ -1564,6 +1627,8 @@ mod bench {
         /// `spots`: the player frozen at each of [`spots`] in turn, the camera fixed, each
         /// held for its time after [`SPOT_SETTLE`].
         Spots,
+        /// `watch`: changes nothing; reports the control gate in the beacon.
+        Watch,
     }
 
     impl Route {
@@ -1573,6 +1638,7 @@ mod bench {
                 "downtown" => Some(Route::Downtown),
                 "drive" => Some(Route::Drive),
                 "spots" => Some(Route::Spots),
+                "watch" => Some(Route::Watch),
                 _ => None,
             }
         }
@@ -1583,6 +1649,7 @@ mod bench {
                 Route::Downtown => "downtown",
                 Route::Drive => "drive",
                 Route::Spots => "spots",
+                Route::Watch => "watch",
             }
         }
     }
@@ -1832,12 +1899,17 @@ lake-motel      -5350  3490  ground  90  60
             Some((i, stage, since)) if route == Route::Spots => {
                 let name = spots().get(i).map_or("", |s| s.name.as_str());
                 format!(
-                    "{{\"name\":\"spots\",\"state\":\"{state}\",\"spot\":\"{name}\",\"index\":{i},\"stage\":\"{stage}\",\"for\":{:.1},\"laps\":{}}}",
+                    "{{\"name\":\"spots\",\"state\":\"{state}\",\"spot\":\"{name}\",\"index\":{i},\"stage\":\"{stage}\",\"for\":{:.1},\"laps\":{},\"control\":{}}}",
                     since.elapsed().as_secs_f32(),
-                    LAPS.load(Ordering::Relaxed)
+                    LAPS.load(Ordering::Relaxed),
+                    super::control_json()
                 )
             }
-            _ => format!("{{\"name\":\"{}\",\"state\":\"{state}\"}}", route.name()),
+            _ => format!(
+                "{{\"name\":\"{}\",\"state\":\"{state}\",\"control\":{}}}",
+                route.name(),
+                super::control_json()
+            ),
         }
     }
 }
