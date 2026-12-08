@@ -29,6 +29,7 @@ mod haptics;
 mod taps;
 mod playstation;
 mod ps5_trigger;
+mod record;
 mod script;
 mod sdl;
 mod stats;
@@ -1091,7 +1092,13 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(record::wrap(host()))));
+
+/// The control anchor (`LARP_INPUT_RECORD`, `LARP_INPUT_SCRIPT` `c<seconds>`): the game's
+/// control gate has opened. Called by apps/larp's route; the first call counts.
+pub fn input_anchor() {
+    script::set_anchor();
+}
 
 type This = *const Object;
 type Out = *mut *const c_void;

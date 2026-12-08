@@ -10,6 +10,8 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | c<seconds> since the control anchor ([`anchor`]: the game's
+//!         control gate opening, apps/larp `route.rs`; never without a route)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -30,7 +32,7 @@ use super::{
     RIGHT_STICK, Source, UP, VIEW, X, Y,
 };
 
-const BUTTONS: [(&str, u32); 14] = [
+pub(super) const BUTTONS: [(&str, u32); 14] = [
     ("A", A),
     ("B", B),
     ("X", X),
@@ -53,6 +55,26 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    /// After the control anchor.
+    Anchor(Duration),
+}
+
+/// The control anchor: when the game's control gate first opened (the
+/// player in the world, controllable for 5 s; apps/larp `route.rs`). A
+/// recording ([`super::record`]) and its replay time their steps from it, so
+/// both line up whatever loading and cutscenes took.
+static ANCHOR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Sets the control anchor to now, the first time only.
+pub(super) fn set_anchor() {
+    if ANCHOR.set(Instant::now()).is_ok() {
+        tracing::info!(frame = larp_gpu::frame::current(), "input: the control anchor is set (c0)");
+    }
+}
+
+/// The control anchor, once set.
+pub(super) fn anchor() -> Option<Instant> {
+    ANCHOR.get().copied()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,8 +113,19 @@ impl fmt::Display for What {
     }
 }
 
+fn seconds(word: &str, number: &str) -> Result<Duration, String> {
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|s| *s >= 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .ok_or_else(|| format!("bad time `{word}`"))
+}
+
 fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
+    if let Some(after) = word.strip_prefix('c') {
+        seconds(word, after).map(When::Anchor)
+    } else if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
@@ -106,7 +139,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>` or `c<seconds>`)"))
     }
 }
 
@@ -168,6 +201,12 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     Ok(steps)
 }
 
+/// How many steps `text` holds, for the recorder's tests.
+#[cfg(test)]
+pub(super) fn parse_for_tests(text: &str) -> Result<usize, (usize, String)> {
+    parse(text).map(|s| s.len())
+}
+
 #[cfg(test)]
 mod parse_tests {
     use super::{What, When, X, parse};
@@ -184,6 +223,14 @@ mod parse_tests {
         assert_eq!(steps[1].when, When::Frame(10));
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
+    }
+
+    #[test]
+    fn anchor_times_read() {
+        let steps = parse("c2.5 down X\nc0 up X\n").expect("the script is read");
+        assert_eq!(steps[0].when, When::Anchor(Duration::from_millis(2500)));
+        assert_eq!(steps[1].when, When::Anchor(Duration::ZERO));
+        assert!(parse("c-1 down X\n").is_err());
     }
 }
 
@@ -263,6 +310,7 @@ impl Scripted {
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::Anchor(at) => anchor().is_some_and(|a| now.saturating_duration_since(a) >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);

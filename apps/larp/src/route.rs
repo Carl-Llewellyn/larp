@@ -135,6 +135,12 @@ fn update_control() -> Step<()> {
     }
     c.1 = if bits & CONTROL_NEED == CONTROL_NEED { c.1.or(Some(Instant::now())) } else { None };
     c.0 = bits;
+    let open = c.1.is_some_and(|t| t.elapsed() >= CONTROL_STABLE);
+    drop(c);
+    if open {
+        // The moment a pad recording and its replay count from (the first opening only).
+        larp_hle::modules::gameinput::input_anchor();
+    }
     Ok(())
 }
 
