@@ -103,7 +103,7 @@ display is 1920x1080, and nothing may target above it: `resolution = 1080p`, and
 
 | Gap | larp's answer | Switch | Commit |
 |---|---|---|---|
-| Card bound to VFIO, headless | `nvidia.sh` moves it to the NVIDIA driver; `run.sh --gpu nvidia` renders on it with PRIME render offload (the AMD card displays); only the game gets group `nvgpu` | `--gpu nvidia` | d939cee, f2dbcf8 |
+| Card headless (VFIO passthrough removed 2026-12-08; it boots on nvidia) | `run.sh --gpu nvidia` renders on it with PRIME render offload (the AMD card displays); only the game gets group `nvgpu` | `--gpu nvidia` | d939cee, f2dbcf8 |
 | No mesh shaders (the title has 6,685) | Each mesh stage runs as a compute pass into a per-group output buffer, then a generated vertex program unpacks it. Indirect mesh dispatches go through a prep pass that writes the arguments and a slot map. | `LARP_MESH_EMULATION=1/0` | 1542c9b |
 | No fragment barycentrics | Pixel programs read `LARPBARY`/`LARPV1_`/`LARPV2_` written by the unpack program, or by a generated geometry stage for title vertex shaders (~1,175 pipelines vkd3d used to refuse) | `LARP_EMULATE_BARYCENTRICS=1/0` (part of the shader cache key) | 1542c9b, f086195 |
 | Slow fp16; partial 64-lane waves on 32-lane warps | An f16 wave sum over a partial wave is summed in f32 and rounded once. Wave64 code is lowered to wave32 using the v_movrels chain form, because the tree form crashed NVIDIA's compiler. | | 1542c9b, 53771c4 |

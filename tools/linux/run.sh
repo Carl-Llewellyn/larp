@@ -74,7 +74,7 @@ if [ "${LARP_SNAPSHOTS:-$([ -n "${LARP_INPUT_CONTROL:-}" ] && [ -z "${LARP_PRELO
 fi
 export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}" DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
 case "$LARP_GPU" in
-    nvidia) # The 1080 Ti is kept for VFIO: tools/linux/nvidia.sh up binds it; its device files are root:nvgpu 0660,
+    nvidia) # The 1080 Ti boots on nvidia (tools/linux/nvidia.sh up if it was unloaded); its device files are root:nvgpu 0660,
             # so the game (only) runs with that group, not the desktop.
             if [ ! -e /dev/nvidia0 ]; then echo "1080 Ti not bound to nvidia: tools/linux/nvidia.sh up" >&2; exit 1; fi
             if ! id -nG | tr " " "\n" | grep -qx nvgpu && [ -z "${LARP_NVGPU_REEXEC:-}" ]; then

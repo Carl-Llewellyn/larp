@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# The GTX 1080 Ti (01:00.0) for larp on makwa, and back to the VM.
+# The GTX 1080 Ti (01:00.0) for larp on makwa.
 #
-# makwa keeps the card for VFIO passthrough: vfio-pci ids in /etc/modprobe.d/vfio.conf,
-# NVIDIA modules blacklisted on the kernel command line (auto-load only; explicit modprobe
-# works), device files root:nvgpu 0660 (nvidia-private.conf) so desktop apps don't open it,
-# Hyprland pinned to the AMD card (AQ_DRM_DEVICES). nvidia-drm loads modeset=1 fbdev=0 for
-# PRIME render offload.
+# Since 2026-12-08 makwa no longer keeps the card for VFIO passthrough (vfio.conf,
+# the NVIDIA blacklist and the initramfs vfio modules are gone), so it boots on nvidia.
+# Device files stay root:nvgpu 0660 (nvidia-private.conf) so desktop apps don't open it;
+# udev keeps it off seat0 and Hyprland is pinned to the AMD card (AQ_DRM_DEVICES).
+# nvidia-drm loads modeset=1 fbdev=0 for PRIME render offload.
 #
-#   nvidia.sh up      bind 01:00.0 to nvidia (580xx), load the modules
-#   nvidia.sh down    unload them, clear the override (card ready for the VM again)
+#   nvidia.sh up      bind 01:00.0 to nvidia (580xx), load the modules (also takes it from vfio-pci)
+#   nvidia.sh down    unload them, clear the override (driver swaps)
 #   nvidia.sh status
 #   nvidia.sh run CMD...   run CMD as carl with group nvgpu (what run.sh --gpu nvidia uses)
 set -euo pipefail
