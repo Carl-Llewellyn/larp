@@ -9,6 +9,7 @@ Local planning note for `larpcity/larp`, never sent upstream. Updated 2026-12-08
 | Fork | `Carl-Llewellyn/larp` (remote `origin`; `upstream` = larpcity/larp) | made 2026-12-08 |
 | PR #3541: NVIDIA card that DXVK reports as AMD is not AMD | branch `fix/dxvk-nvidia-not-amd`, worktree `../pr-wt` | open; one outside AI review said "approve" (not a maintainer); CI not yet approved for a first-time contributor |
 | Issue #417: mesh-shader fallback | our plan and evidence posted as [comment 7510136117](https://github.com/larpcity/larp/issues/417#issuecomment-7510136117) | waiting for a maintainer (`vanya890` set the bar: one GPU family, one bounded mesh-shader class, visual parity tests against the native path) |
+| PR A: barycentric fallback | branch `pascal/barycentric-fallback` (`b97762d`), pushed to the fork, worktree `../pr-a`; details in [pr-a-barycentric-fallback.md](pr-a-barycentric-fallback.md) | built and tested; **not opened** (waiting on #417 and the 5700 XT stock-Mesa runs) |
 | Related | #2943 (RX 5700 XT, no geometry), #1791 (no-RT fallback lighting), #1300 / #1129 / #539 (Pascal refusals, closed) | |
 | Competing | PR #3198: documents RDNA 1 as unsupported and widens exit 78 to missing shader capabilities | ours would supersede it; say so in each PR |
 
@@ -26,6 +27,14 @@ Upstream's bar (`AGENTS.md`, PR template), which applies to every PR below:
 Each one is cut from `upstream/main` on its own branch, then merged into our `master`. Commits carry no trailers.
 
 ### A. Barycentric fallback for title vertex+pixel pipelines
+
+**Done 2026-12-08, not opened**: see [pr-a-barycentric-fallback.md](pr-a-barycentric-fallback.md).
+Found while building it:
+- Upstream's startup check (#2761, `require_shader_caps`) exits when mesh shaders are missing, so **A alone lets no
+  card start upstream**. A now stops counting emulated barycentrics as missing; B is still needed for Pascal.
+- Upstream's own `larp-shader` GPU tests fail 7 times on the 1080 Ti on unmodified `main` (d16/normalized buffer
+  formats, `v_perm` indexed reads). Not ours; candidates for C or an upstream bug report.
+
 - **Fixes:** the ~1,272 VS+PS pipelines Pascal refuses with `E_INVALIDARG` (the reports in #417 and #1300). On RDNA 1 under Windows this is #2126.
 - **From:**
   - `951bcc8`: all of `emit/bary_gs.rs`.
