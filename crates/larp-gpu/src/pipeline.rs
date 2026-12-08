@@ -129,13 +129,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 /// title's program hash: a line `LARP-SHADER-MAP title=<hash> stage=<stage> variant=<v> vkd3d=<hash>`.
 fn note_vkd3d_hash(hash: &str, stage: &str, variant: &str, dxil: &[u8]) {
     static ON: OnceLock<bool> = OnceLock::new();
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u64)>>> = std::sync::Mutex::new(None);
     if !*ON.get_or_init(|| larp_core::switch::on("LARP_SHADER_HASH_MAP")) {
         return;
     }
     let vkd3d = vkd3d_hash(dxil);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.get_or_insert_with(Default::default).insert(vkd3d) {
+    // by title and code: two programs can translate to the same code, and each is to be named
+    if seen.get_or_insert_with(Default::default).insert((hash.to_owned(), vkd3d)) {
         tracing::info!("LARP-SHADER-MAP title={hash} stage={stage} variant={variant} vkd3d={vkd3d:016x}");
     }
 }
@@ -352,6 +353,7 @@ impl Shader {
             drop(zone);
             match done {
                 Ok(t) if t.host.mesh_emu.is_some() => {
+                    note_vkd3d_hash(&self.hash, self.stage, "mesh-emu", &t.host.dxil);
                     if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
                         let path = std::path::PathBuf::from(dir).join(format!("{}.mesh-emu.dxil", self.hash));
                         let _ = std::fs::write(path, &t.host.dxil);
