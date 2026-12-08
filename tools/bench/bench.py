@@ -378,7 +378,11 @@ class Watch:
         if not cap or not getattr(self, "pending_shots", None):
             return
         seen = getattr(self, "shots_seen", set())
-        new = sorted((p for p in cap.glob("frame-*.png") if p.name not in seen), key=lambda p: p.stat().st_mtime)
+        def asked(p):  # larp also saves every power-of-two frame; those are not answers to `now`
+            n = p.stem.split("-")[1]
+            return n.isdigit() and int(n) & (int(n) - 1) != 0
+        new = sorted((p for p in cap.glob("frame-*.png") if p.name not in seen and asked(p)
+                      and p.stat().st_mtime >= self.pending_shots[0][1] - 1), key=lambda p: p.stat().st_mtime)
         for p in new:
             if not self.pending_shots:
                 break

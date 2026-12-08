@@ -53,21 +53,29 @@ def main():
     ap.add_argument("--game-size", type=lambda s: int(s, 16), default=0x8000000)
     ap.add_argument("--functions", default=str(next(WORK.glob("re/*/game_scarlett_master.exe.functions.tsv"))))
     ap.add_argument("--top", type=int, default=50)
+    ap.add_argument("--tid", type=int, action="append", help="only these threads' samples count")
+    ap.add_argument("--hz", type=float, default=499, help="perf's -F, for each thread's busy share")
+    ap.add_argument("--seconds", type=float, default=0, help="the recording's length, for each thread's busy share")
     a = ap.parse_args()
 
     starts, rows = load_functions(a.functions)
     larp = larp_exe_range(a.maps)
-    out = subprocess.run(["perf", "script", "-i", a.perf_data, "-F", "ip,sym,dso", "-G"],
+    out = subprocess.run(["perf", "script", "-i", a.perf_data, "-F", "tid,comm,ip,sym,dso", "-G"],
                          capture_output=True, text=True).stdout
     counts = collections.Counter()
     larp_ips = collections.Counter()
     total = 0
-    pat = re.compile(r"^\s*([0-9a-f]+)\s+(.*?)\s*\((.*)\)\s*$")
+    pat = re.compile(r"^\s*(.*?)\s+(\d+)\s+([0-9a-f]+)\s+(.*?)\s*\((.*)\)\s*$")
+    threads = collections.Counter()
     for line in out.splitlines():
         m = pat.match(line)
         if not m:
             continue
-        ip, sym, dso = int(m.group(1), 16), m.group(2), m.group(3)
+        comm, tid = m.group(1), int(m.group(2))
+        ip, sym, dso = int(m.group(3), 16), m.group(4), m.group(5)
+        threads[(tid, comm)] += 1
+        if a.tid and tid not in a.tid:
+            continue
         total += 1
         if a.game_base <= ip < a.game_base + a.game_size:
             rva = ip - a.game_base
@@ -97,6 +105,10 @@ def main():
     print("by module:")
     for mod, n in by_module.most_common(15):
         print(f"  {100 * n / total:6.2f}%  {mod}")
+    print("by thread (busy: samples / (seconds x hz)):")
+    for (tid, comm), n in threads.most_common(15):
+        busy = f"{100 * n / (a.seconds * a.hz):5.1f}% busy" if a.seconds else ""
+        print(f"  {100 * n / total:6.2f}%  {tid:8} {comm[:30]:30} {busy}")
     print(f"top {a.top} functions (self):")
     for (mod, name, rva), n in counts.most_common(a.top):
         print(f"  {100 * n / total:6.2f}%  {mod:28} {name[:110]} {rva}")

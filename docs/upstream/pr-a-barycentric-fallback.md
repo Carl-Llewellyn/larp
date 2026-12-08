@@ -1,6 +1,6 @@
 # PR A: barycentric fallback (upstream #417)
 
-Local record, never sent upstream. Branch `pascal/barycentric-fallback` (commit `b97762d`, based on upstream
+Local record, never sent upstream. Branch `pascal/barycentric-fallback` (commit `7ab6f75`, based on upstream
 `3e6c00c`), pushed to `Carl-Llewellyn/larp`, worktree `../pr-a`. **No PR opened yet**: see "Before opening".
 
 ## What it does
@@ -97,50 +97,13 @@ Upstream with only this PR can't start on either card (no mesh shaders), so in-g
    first, A waits.
 3. Then open it with the body below.
 
-## Draft PR body
+## PR body
 
-Title: `feat(gpu): barycentric fallback for GPUs without SV_Barycentrics (#417)`
+Ready in [bodies/barycentric-fallback.md](bodies/barycentric-fallback.md), in upstream's full template. Send it
+with `tools/upstream/pr.sh open pascal/barycentric-fallback` once the "Before opening" items are done.
 
-> ## Summary
-> Part of #417. On a GPU without `SV_Barycentrics` (GTX 10 series; RDNA 1 under Windows, #2126), vertex+pixel
-> pipelines whose translated pixel shader reads barycentrics are refused with `E_INVALIDARG` (#1300, #1129). With
-> this PR the translator reads the corner weights, and corners 1 and 2 of constant inputs, from inputs of ours, and
-> pipeline creation adds a generated geometry stage between the title's vertex shader and the pixel shader that
-> writes them.
->
-> On its own this doesn't let Pascal or RDNA 1 start: `require_shader_caps` still refuses them for missing mesh
-> shaders (the other half of #417). It removes barycentrics from that list.
->
-> ## Should This Land?
-> - **Linked issue & reproduction:** #417 (Pascal refusal data in its comments, #1300). Reproduced on a GTX 1080 Ti
->   (NVIDIA 580, Wine + vkd3d-proton 3.2): without the fallback the pipelines are refused; with it (and mesh
->   emulation from our fork) no graphics pipelines are refused in a 5-minute in-game run, and the 64 left are all
->   ray-query compute.
-> - **Why this is the simplest fix:** the geometry stage reuses the translator's existing GS path (as the rectangle
->   stage does). Nothing changes on GPUs with barycentrics.
-> - **Project Goal:** `goal:amd-linux-parity`
-> - **Net cost:** +740/-7, of which ~330 lines are `bary_gs.rs` and ~140 its tests. A geometry stage only on GPUs
->   without barycentrics. No new `unsafe`.
-> - **New `LARP_*` env vars:** `LARP_EMULATE_BARYCENTRICS=0/1`, a debug override so the fallback can be compared
->   with the native path on a card that has barycentrics. The capability decides otherwise. I'll remove it once
->   that comparison is done if you'd rather not keep it.
-> - **Overlapping PRs:** #3198 documents RDNA 1 as unsupported. This (with the mesh half) would supersede that.
->
-> ## Shader / Pipeline Cache Impact
-> - [x] **FULL**: changes `larp-shader` sources and adds the flag to the translation key. On GPUs with barycentrics
->   the emitted DXIL is unchanged: every new path is behind the emulation flag.
->
-> ## Before / After Evidence
-> - 1080 Ti: refusals before as in #1300; after: 0 graphics refusals (with mesh emulation from our fork).
-> - Wave32 NVIDIA / wave64 AMD: no lane-dependent code; the GS is per triangle.
-> - The generated GS passes `dxil.dll` validation in the new unit tests.
->
-> ## Testing & Verification
-> - [x] New tests: `bary_gs::tests` (3, with DXIL validation), `host::barycentrics_are_emulated_only_where_missing_or_asked`
-> - [ ] `cargo test --workspace`: all pass except `larp-shader --lib`, whose 7 GPU tests fail on a GTX 1080 Ti the
->   same way on unmodified `main` (list in a comment)
-> - [x] `cargo check --workspace --features diagnostics`
-> - [x] `cargo build --release -p larp`
-> - [x] In-game: GTX 1080 Ti, NVIDIA 580, CachyOS, Wine + vkd3d-proton 3.2 (fork build with the same code)
->
-> Credit: the pixel-side emulation follows GabrieelDuart/GabeGTA6 `da2af1f` (GPL-3.0-or-later).
+## Changes since the first build
+
+- 2026-12-08: dropped the `#[ignore]`d `barycentric_gs_corpus` test from the PR. It read three undocumented
+  `LARP_GS_*` variables, which `pr.sh check` flagged; upstream has no env-driven corpus tests. It stays on our
+  `master`. Lines wrapped to 100 columns as rustfmt would.
