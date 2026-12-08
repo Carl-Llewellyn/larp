@@ -319,7 +319,13 @@ class Watch:
         for line in data.splitlines():
             line = ANSI.sub("", line)
             if self.over is None and (what := over_1080p(line)):
-                if what in UI4K:
+                if what.startswith("draw target") and what not in UI4K:
+                    # the title's own off-screen renders (atlases, 1440p menu images): noted, not fatal;
+                    # larp's output, upscaler and swap chain sizes stay strict
+                    if what not in getattr(self, "noted_targets", set()):
+                        self.noted_targets = getattr(self, "noted_targets", set()) | {what}
+                        self.mark("note", f"title draw target over 1080p: {what}")
+                elif what in UI4K:
                     if not self.ui4k:
                         self.ui4k = True
                         self.mark("diag_ui4k", what)
