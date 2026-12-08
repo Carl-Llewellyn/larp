@@ -23,6 +23,19 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Default null views of the slot's last shape (`crate::descriptor::host` `null_default`): on unless
+/// `LARP_NULL_SHAPE=0`. A slot whose view has ended was made a null 2D view whatever its shaders read it as; a
+/// texture array, cube or 3D instruction (or a buffer load) meeting a 2D descriptor is a mismatch NVIDIA faults on
+/// (Xid 13 TEX LAYOUT) and AMD tolerates.
+pub(crate) fn null_shape() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_NULL_SHAPE").is_ok_and(|v| v.trim() != "0") || std::env::var("LARP_NULL_SHAPE").is_err();
+        tracing::info!(on, "descriptors: default null views of the slot's last view shape (LARP_NULL_SHAPE, on unless 0)");
+        on
+    })
+}
+
 /// Mesh vertex mode (`crate::pipeline::host` `mesh_emulation`): off unless `LARP_MESH_FAST=1`.
 pub(crate) fn mesh_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
