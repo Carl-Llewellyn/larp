@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS errors(run_id INTEGER, key TEXT, level TEXT, first_t 
 CREATE TABLE IF NOT EXISTS artifacts(run_id INTEGER, kind TEXT, path TEXT, t REAL);
 CREATE TABLE IF NOT EXISTS notes(run_id INTEGER, t REAL, text TEXT);
 """
-PHASE_ORDER = ["launched", "mapped", "starting", "front", "pipelines_done", "building", "in_game", "in_control", "in_area"]
+PHASE_ORDER = ["launched", "mapped", "starting", "front", "pipelines_done", "building", "in_game", "in_control", "route_done", "in_area"]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -276,6 +276,13 @@ class Watch:
         env.update(self.p.get("env", {}))
         env["LARP_BEACON"] = winpath(self.beacon)
         env["LARP_INPUT_CONTROL"] = winpath(self.control)
+        if env.get("LARP_ROUTE"):
+            self.go = BENCH / f"go-{self.run}"
+            env["LARP_ROUTE_GO"] = winpath(self.go)
+            # Frames on demand (a file named `now`): proof of where the route put the player.
+            self.cap = BENCH / f"cap-{self.run}"
+            self.cap.mkdir(exist_ok=True)
+            env["LARP_CAPTURE"] = winpath(self.cap)
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
@@ -348,7 +355,60 @@ class Watch:
                 self.mark("pipelines_done", f"made {pl['made']} loaded {pl['loaded']}, nothing queued for 30 s")
         else:
             self.pipelines_zero_since = None
+        self.route_step(b)
+        self.collect_shots()
+        r = b.get("route") or {}
+        # a second frame late in each hold (the hold itself is measured: not at its start)
+        if r.get("stage") == "hold" and 40 < r.get("for", 0) < 42 and getattr(self, "late_shot", None) != r.get("spot"):
+            self.late_shot = r.get("spot")
+            self.shot(f"{r['spot']}-hold-late")
         self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, ph, json.dumps(b)))
+
+    def shot(self, label):
+        """Asks larp for a frame (LARP_CAPTURE's `now`); the next new frame-*.png is named after `label`."""
+        cap = getattr(self, "cap", None)
+        if not cap:
+            return
+        (cap / "now").touch()
+        self.pending_shots = getattr(self, "pending_shots", []) + [(label, time.time())]
+
+    def collect_shots(self):
+        """Names the frames larp wrote for each request, in order, and records them as artifacts."""
+        cap = getattr(self, "cap", None)
+        if not cap or not getattr(self, "pending_shots", None):
+            return
+        seen = getattr(self, "shots_seen", set())
+        new = sorted((p for p in cap.glob("frame-*.png") if p.name not in seen), key=lambda p: p.stat().st_mtime)
+        for p in new:
+            if not self.pending_shots:
+                break
+            label, _ = self.pending_shots.pop(0)
+            target = cap / f"{len(seen):02d}-{label}.png"
+            p.rename(target)
+            seen.add(target.name)
+            self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "shot", str(target), time.time()))
+            self.mark("shot", f"{label}: {target}")
+        self.shots_seen = seen
+
+    def route_step(self, b):
+        """Follows the beacon's `route`: marks each spot's stage, `route_done` at the end, a failure."""
+        r = b.get("route")
+        if not r:
+            return
+        key = (r.get("state"), r.get("spot"), r.get("stage"))
+        if key == getattr(self, "route_key", None):
+            return
+        self.route_key = key
+        state = r.get("state")
+        if r.get("spot") is not None:
+            self.mark("spot", f"{r['spot']} {r.get('stage')} (lap {r.get('laps', 0)}, route {state})")
+            self.shot(f"{r['spot']}-{r.get('stage')}")
+        else:
+            self.mark("route", state)
+        if r.get("stage") == "done":
+            self.mark("route_done", f"every spot held")
+        elif state in ("failed", "failed_after_setup", "stopped"):
+            self.route_failed = f"route {state} (see the log's bench route lines)"
 
     def done_reason(self):
         """Why the run should end now, or None."""
@@ -363,6 +423,8 @@ class Watch:
             return "hung (beacon not updated for 120 s)"
         if self.last_beacon_t is None and elapsed > 300:
             return "no beacon after 300 s"
+        if getattr(self, "route_failed", None):
+            return self.route_failed
         goal = self.p.get("until")
         if goal and goal in PHASE_ORDER and PHASE_ORDER.index(self.max_phase) >= PHASE_ORDER.index(goal):
             if self.goal_since is None:
@@ -402,6 +464,9 @@ class Watch:
                 if moved >= max(0.5, 3 * drift):
                     self.mark("in_control", f"moved {moved:.2f} m with the stick vs {drift:.2f} m without; focus {pos} (try {tries})")
                     self.control_since = now
+                    if getattr(self, "go", None):
+                        self.go.touch()
+                        self.mark("route_go", "the route may begin")
                 else:
                     self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, now - self.t0, "probe",
                                    f"not controllable yet: moved {moved:.2f} m vs drift {drift:.2f} m (try {tries})"))
@@ -409,7 +474,7 @@ class Watch:
                     if tries % 3 == 0:
                         self.send("press A 3000")
             return
-        if self.p.get("turn"):
+        if self.p.get("turn") and not getattr(self, "go", None):
             step = int(now // 3) % 2
             if step != getattr(self, "turn_step", None):
                 self.turn_step = step
@@ -572,6 +637,9 @@ KINDS = {
     "explore": {"until": "in_area", "timeout": 3600},
     "enter": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600},
     "control": {"until": "in_control", "hold": 300, "drive": "enter_game", "timeout": 3600},
+    # LARP_ROUTE=spots: once in control the player is put, frozen, on each fixed spot in turn (20 s settle,
+    # then the spot's hold, measured); the run ends when the last is held. Spots from LARP_ROUTE_SPOTS.
+    "route": {"until": "route_done", "drive": "enter_game", "timeout": 3600, "env": {"LARP_ROUTE": "spots"}},
     "drops": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600, "profile": "diag"},  # stays up for driving it by hand/keys; ends at timeout
 }
 
@@ -710,6 +778,24 @@ def cmd_show(a):
         print(f"note: {n['text']}")
     for x in c.execute("SELECT * FROM artifacts WHERE run_id=?", (a.run,)):
         print(f"artifact {x['kind']}: {x['path']}")
+    spots = {}
+    for row in c.execute("SELECT t, data FROM samples WHERE run_id=? ORDER BY t", (a.run,)):
+        try:
+            b = json.loads(row["data"])
+        except (TypeError, ValueError):
+            continue
+        r = b.get("route") or {}
+        if r.get("stage") == "hold" and b.get("phase") == "in_game":
+            sp = spots.setdefault((r.get("laps", 0), r["spot"]), {"fps": [], "queued": 0})
+            sp["fps"].append(b.get("frame_hz", 0.0))
+            sp["queued"] = max(sp["queued"], b["pipelines"]["making"] + b["pipelines"]["queued"])
+    if spots:
+        print("spots (hold windows; beacon frame rate over each sample):")
+        for (lap, name), sp in spots.items():
+            f = sorted(sp["fps"])
+            mean = sum(f) / len(f)
+            print(f"  lap {lap} {name:18} {len(f):4} samples  mean {mean:6.2f} fps  low 5% {f[len(f) // 20]:6.2f}"
+                  f"  pipelines queued max {sp['queued']}" + ("  NOT VALID: compiling" if sp["queued"] else ""))
 
 
 def cmd_setups(a):
