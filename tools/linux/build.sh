@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-builds larp.exe (x86_64-pc-windows-msvc) with cargo-xwin and stages a runnable folder.
-#   tools/linux/build.sh [release|diag|tracy|dev] [extra cargo args...]
+#   tools/linux/build.sh [release|diag|diag-hsw|tracy|dev] [extra cargo args...]
 #     release  plain release (what the package ships)
 #     diag     release + `diagnostics` (debug logs, capture switches, stack dumps)
 #     tracy    release + `tracy` (Tracy client on 127.0.0.1:8086)
@@ -12,6 +12,10 @@ profile="${1:-release}"; shift || true
 case "$profile" in
     release) args=(--release);                                    dir=release ;;
     diag)    args=(--profile diag --features diagnostics);         dir=diag ;;
+    diag-hsw) args=(--profile diag-hsw --features diagnostics);    dir=diag-hsw
+             # makwa only (i7-5820K, Haswell-E): AVX2/FMA/BMI2 code; its own target folder.
+             export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=haswell" CFLAGS="${CFLAGS:+$CFLAGS }-march=haswell"
+             export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-march=haswell" CARGO_TARGET_DIR="$LARP_SRC/target-hsw" ;;
     tracy)   args=(--profile tracy --features tracy);              dir=tracy ;;
     dev)     args=();                                              dir=debug ;;
     *) echo "unknown profile $profile" >&2; exit 1 ;;
@@ -22,7 +26,7 @@ cd "$LARP_SRC"
 export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HOME/.cache/cargo-xwin}"
 cargo xwin build --target x86_64-pc-windows-msvc -p larp "${args[@]}" "$@"
 
-out="$LARP_SRC/target/x86_64-pc-windows-msvc/$dir"
+out="${CARGO_TARGET_DIR:-$LARP_SRC/target}/x86_64-pc-windows-msvc/$dir"
 bin="$LARP_WORK/bin-$profile"
 mkdir -p "$bin"
 cp -f "$out/larp.exe" "$bin/"
