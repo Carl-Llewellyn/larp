@@ -123,6 +123,28 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .clone()
 }
 
+/// `LARP_SHADER_HASH_MAP=1`: each program's code as handed to the host (a variant once), logged with the
+/// hash vkd3d-proton gives that code (64-bit FNV-1 of the container, `vkd3d_shader_hash`), so the
+/// driver's statistics vkd3d logs by its hash (our build's `VKD3D_LARP_PIPELINE_STATS`) join the
+/// title's program hash: a line `LARP-SHADER-MAP title=<hash> stage=<stage> variant=<v> vkd3d=<hash>`.
+fn note_vkd3d_hash(hash: &str, stage: &str, variant: &str, dxil: &[u8]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| larp_core::switch::on("LARP_SHADER_HASH_MAP")) {
+        return;
+    }
+    let vkd3d = vkd3d_hash(dxil);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(Default::default).insert(vkd3d) {
+        tracing::info!("LARP-SHADER-MAP title={hash} stage={stage} variant={variant} vkd3d={vkd3d:016x}");
+    }
+}
+
+/// vkd3d-proton's hash of a shader container (`vkd3d_shader_hash`: FNV-1, 64 bits).
+fn vkd3d_hash(code: &[u8]) -> u64 {
+    code.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
+}
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
@@ -193,6 +215,7 @@ impl Shader {
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
                 if let Ok(t) = &done {
+                    note_vkd3d_hash(&self.hash, self.stage, if t.replaced { "replaced" } else { "translated" }, &t.host.dxil);
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -287,6 +310,7 @@ impl Shader {
                 drop(zone);
                 match done {
                     Ok(t) => {
+                        note_vkd3d_hash(&self.hash, self.stage, "quad", &t.host.dxil);
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -358,7 +382,10 @@ impl Shader {
                 return None;
             }
             match translate_as(&self.container, Variant::MeshIo) {
-                Ok(t) if t.host.mesh_emu.is_some() => Some(t),
+                Ok(t) if t.host.mesh_emu.is_some() => {
+                    note_vkd3d_hash(&self.hash, self.stage, "mesh-io", &t.host.dxil);
+                    Some(t)
+                }
                 Ok(_) => None,
                 Err(e) => {
                     tracing::debug!(hash = %self.hash, error = %e, "mesh vertex mode: no index-only compute step");
@@ -379,6 +406,7 @@ impl Shader {
             larp_shader::emit::translate_mesh_vertex(&self.container, emu, ps_dxil)
         }
         .map_err(|e| e.to_string())?;
+        note_vkd3d_hash(&self.hash, self.stage, if indexed { "mesh-vertex-indexed" } else { "mesh-vertex" }, &host.dxil);
         Ok(Translated {
             host,
             used: io.used.clone(),
@@ -1242,5 +1270,15 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod vkd3d_hash_tests {
+    /// FNV-1 64 (multiply, then xor), as vkd3d-proton hashes a shader: the published value for "a".
+    #[test]
+    fn matches_fnv1_64() {
+        assert_eq!(super::vkd3d_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(super::vkd3d_hash(b"a"), 0xaf63_bd4c_8601_b7be);
     }
 }

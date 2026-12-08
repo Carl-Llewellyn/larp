@@ -2733,6 +2733,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             emu: OnceLock::new(),
+            io: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
