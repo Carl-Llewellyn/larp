@@ -498,6 +498,18 @@ class Watch:
                     if tries % 3 == 0:
                         self.send("press A 3000")
             return
+        r = b.get("route") or {}
+        if r.get("stage") == "walk":
+            # the same walk every time, by the stage's own clock: forward 4 s, right 2 s, forward 4 s, stop
+            t = r.get("for", 0)
+            want = "stick l 0 1" if t < 4 or 6 <= t < 10 else "stick l 1 0" if t < 6 else "stick l 0 0"
+            if want != getattr(self, "walk_input", None):
+                self.walk_input = want
+                self.send(want)
+            return
+        if getattr(self, "walk_input", None) not in (None, "stick l 0 0"):
+            self.walk_input = "stick l 0 0"
+            self.send("stick l 0 0")
         if self.p.get("turn") and not getattr(self, "go", None):
             step = int(now // 3) % 2
             if step != getattr(self, "turn_step", None):

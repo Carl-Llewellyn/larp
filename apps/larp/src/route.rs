@@ -837,6 +837,8 @@ enum Phase {
     SpotSettle(usize, Instant),
     /// spots: spot `i` held and measured.
     SpotHold(usize, Instant),
+    /// spots: after spot `i`'s hold, the player free to walk ([`bench::spot_walk`]).
+    SpotWalk(usize, Instant),
     Stopped,
 }
 
@@ -1064,7 +1066,7 @@ impl Driver {
             Phase::SpotGround(i, since) => spot_ground(i, since)?,
             Phase::SpotSettle(i, since) => {
                 hold_view(i)?;
-                if since.elapsed() < bench::SPOT_SETTLE {
+                if since.elapsed() < bench::spot_settle() {
                     Phase::SpotSettle(i, since)
                 } else {
                     if i == 0 && !self.started {
@@ -1086,16 +1088,20 @@ impl Driver {
                 let spots = bench::spots();
                 if since.elapsed().as_secs_f32() < spots[i].hold {
                     Phase::SpotHold(i, since)
-                } else if i + 1 < spots.len() || bench::spots_loop() {
-                    let next = (i + 1) % spots.len();
-                    if next == 0 {
-                        bench::count_lap();
-                    }
-                    go_to_spot(next)?
+                } else if bench::spot_walk().is_some() {
+                    freeze(player()?, false)?;
+                    bench::set_stage(i, "walk");
+                    tracing::info!("bench route: spots: {} walk", spots[i].name);
+                    Phase::SpotWalk(i, Instant::now())
                 } else {
-                    bench::set_stage(i, "done");
-                    tracing::info!("bench route: spots: all {} held", spots.len());
-                    Phase::Stopped
+                    next_spot(i)?
+                }
+            }
+            Phase::SpotWalk(i, since) => {
+                if since.elapsed() < bench::spot_walk().unwrap_or_default() {
+                    Phase::SpotWalk(i, since)
+                } else {
+                    next_spot(i)?
                 }
             }
             Phase::Stopped => Phase::Stopped,
@@ -1144,6 +1150,22 @@ impl Driver {
 }
 
 /// spots: the player frozen high over spot `i` while its area streams in.
+/// After spot `i`: the next, or the end.
+fn next_spot(i: usize) -> Step<Phase> {
+    let spots = bench::spots();
+    if i + 1 < spots.len() || bench::spots_loop() {
+        let next = (i + 1) % spots.len();
+        if next == 0 {
+            bench::count_lap();
+        }
+        go_to_spot(next)
+    } else {
+        bench::set_stage(i, "done");
+        tracing::info!("bench route: spots: all {} held", spots.len());
+        Ok(Phase::Stopped)
+    }
+}
+
 fn go_to_spot(i: usize) -> Step<Phase> {
     let spot = &bench::spots()[i];
     let me = player()?;
@@ -1182,15 +1204,20 @@ fn spot_ground(i: usize, since: Instant) -> Step<Phase> {
                 spot.x,
                 spot.y,
                 spot.heading,
-                bench::SPOT_SETTLE.as_secs()
+                bench::spot_settle().as_secs()
             );
             Ok(Phase::SpotSettle(i, Instant::now()))
         }
         Some(_) => Ok(Phase::SpotGround(i, since)),
-        None if since.elapsed() > GROUND_WAIT => Err(RouteError::Failed(format!(
+        None if since.elapsed() > bench::ground_wait().unwrap_or(GROUND_WAIT) && bench::skip_no_ground() => {
+            tracing::info!("bench route: spots: {} skipped: no ground", spot.name);
+            bench::set_stage(i, "no_ground");
+            next_spot(i)
+        }
+        None if since.elapsed() > bench::ground_wait().unwrap_or(GROUND_WAIT) => Err(RouteError::Failed(format!(
             "the ground at {} did not load in {} s",
             spot.name,
-            GROUND_WAIT.as_secs()
+            bench::ground_wait().unwrap_or(GROUND_WAIT).as_secs()
         ))),
         None => Ok(Phase::SpotGround(i, since)),
     }
@@ -1800,7 +1827,36 @@ mod bench {
     }
 
     /// Time on a spot before its hold: streaming, first-use work and pipelines settle.
-    pub const SPOT_SETTLE: Duration = Duration::from_secs(20);
+    pub const SPOT_SETTLE_DEFAULT: Duration = Duration::from_secs(20);
+
+    fn secs_env(name: &str, cell: &'static OnceLock<Option<Duration>>) -> Option<Duration> {
+        *cell.get_or_init(|| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).map(Duration::from_secs_f32))
+    }
+
+    /// `LARP_ROUTE_SETTLE=<s>`, else 20 s.
+    pub fn spot_settle() -> Duration {
+        static C: OnceLock<Option<Duration>> = OnceLock::new();
+        secs_env("LARP_ROUTE_SETTLE", &C).unwrap_or(SPOT_SETTLE_DEFAULT)
+    }
+
+    /// `LARP_ROUTE_GROUND_WAIT=<s>`: how long a spot's ground may take to load (else 60 s).
+    pub fn ground_wait() -> Option<Duration> {
+        static C: OnceLock<Option<Duration>> = OnceLock::new();
+        secs_env("LARP_ROUTE_GROUND_WAIT", &C)
+    }
+
+    /// `LARP_ROUTE_WALK=<s>`: after each hold, the player unfrozen for this long (stage `walk`;
+    /// the bench walks them with scripted input).
+    pub fn spot_walk() -> Option<Duration> {
+        static C: OnceLock<Option<Duration>> = OnceLock::new();
+        secs_env("LARP_ROUTE_WALK", &C).filter(|d| !d.is_zero())
+    }
+
+    /// `LARP_ROUTE_SKIP_NO_GROUND=1`: a spot whose ground never loads (water) is skipped, not fatal.
+    pub fn skip_no_ground() -> bool {
+        static C: OnceLock<bool> = OnceLock::new();
+        *C.get_or_init(|| std::env::var("LARP_ROUTE_SKIP_NO_GROUND").is_ok_and(|v| v.trim() == "1"))
+    }
 
     /// The spots when `LARP_ROUTE_SPOTS` names no file: places from 6stars' and VIctory's
     /// lists, 60 s each, facing north. Untried as views: record better ones in a file.
