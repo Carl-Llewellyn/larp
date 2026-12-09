@@ -429,6 +429,11 @@ fn bar_probe(t0: std::time::Instant, start: usize, heap_len: usize, from: usize,
     // The heap's size (the feed's heap, known here): the card buffer's. A range past the
     // buffer is not probed (counted with those not made).
     static BUF: OnceLock<Option<(ID3D12Resource, usize, usize)>> = OnceLock::new();
+    // The heap's first fill queues its range before the feed holds the heap: not probed, and the
+    // buffer not made until the heap is known.
+    if heap_len == 0 {
+        return;
+    }
     let probe = BUF.get_or_init(|| {
         let size = (heap_len as u64).next_multiple_of(1 << 16);
         let made = if size == 0 {
