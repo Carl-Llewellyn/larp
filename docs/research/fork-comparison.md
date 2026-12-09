@@ -1,0 +1,76 @@
+# Fork comparison (queued 2026-12-09): ours against pascal-gtx10 and vesper-rdna1
+
+Both forks were reported to give high fps on our two cards. This compares them with our builds on makwa, the same
+machine, the same Wine and vkd3d-proton, the same game build, every run starting with no story save.
+
+Read the results: `python3 tools/bench/analysis/fork_compare.py` (every run from job 297 on), or with run ids.
+
+## The builds
+
+| bench profile | what | built |
+|---|---|---|
+| `release.premerge1209` | ours, perf/pad-record 49d6ebd | makwa |
+| `release.merge1209` | ours + upstream/main 948acdd (85 commits), 06f0c965 on perf/upstream-merge-1209 | makwa |
+| `release.pascal1209` | cicicitroen/pascal-gtx10 c9ebe03 (larp 1.2.6-rc.1 = upstream 6e1c82a2 + the "Pack GTX10" commit) with our bench plumbing added; `d3d12.dll` is its meshemu proxy | kermode |
+| `release.vesper1209` | Fabrizio-Franco1405/vesper-rdna1 17a6b66 (Vesper v0.9.2 + RDNA1 mesh emulation) | kermode |
+
+**pascal-gtx10.** A pack for upstream larp: its own larp changes (an indirect-light stand-in, `ambient.rs`; mesh
+emulation hooks; ray misses) and meshemu, a `d3d12.dll` proxy that emulates mesh shaders, loaded beside larp.exe
+and passing everything else to the real d3d12.dll (here vkd3d-proton, which `prefix.sh` puts in System32).
+Built as the pack builds it (`outils/compiler-larp.ps1`: release, fat LTO, one codegen unit, x86-64-v2;
+`compiler-meshemu.ps1`: /O2 AVX2), cross-built: larp with cargo-xwin, the proxy with clang-cl + lld-link on the
+xwin SDK from its GNU-syntax `.S` files (llvm-ml rejects one MASM construct). meshemu-conv (its shader
+converter) with cargo-xwin, beside the official x64 dxcompiler.dll and dxil.dll.
+
+Bench plumbing added to it, nothing that renders (branch `bench-plumbing` of `~/larp-build/forks/pascal-gtx10`
+on kermode, never pushed): our `beacon.rs` and `route.rs`; our input module (control channel, scripts) with its
+`clock.rs` (inert unless LARP_FIXED_CLOCK) and `mouse.rs`; the beacon's four hook calls and the focus entry of the
+hook table; two stubs (a clock-trace thread id, a replay shot's file name), both unused by the route.
+
+**vesper-rdna1.** Not larp: Vesper, another runtime, and its fork adding mesh emulation for RDNA1. Its parent
+(monte-alt/vesper v0.9.3, ~20 fps at 1440p) targets RDNA 2-4 only and needs hardware mesh shaders, so on the
+5700 XT only the fork can run. The fork's own README gives 2-5 fps on a 5700 XT (v38, interior prologue).
+Built as its README says (release, `--locked`), with `target-cpu=haswell` for makwa's CPU instead of `native`.
+
+## Settings: most of the pack's speed may be its settings
+
+The pack's `settings-gtx10.ini` sets nearly every quality option to `low` and `upscaler_mode = 0.4` with FSR
+(`LARP_UPSCALER=fsr`): 40 % render scale. Its launcher also leaves out 34 shaders (`LARP_LEAVE_OUT`), skips three
+pipelines and sets its light stand-in. Our runs use default quality, no upscaler. So the NVIDIA runs cross them:
+each build with its own settings, and each with the other's. A second data folder, `work/data-gtx10`, holds the
+pack's settings.ini (as its launcher writes on a first run); run.sh takes `LARP_DATA_DIR` from the job.
+Pack environment used: `work/bench/enqueue-matrix-1209.py` (`PACK`), less its keyboard/mouse controls (the bench
+drives a pad) and its on-screen perf overlay.
+
+## The runs (jobs 302-317, `work/bench/enqueue-matrix-1209.py`)
+
+| jobs | card | what |
+|---|---|---|
+| 298-299, 302-304 | 5700 XT | ours, merged against pre-merge, spots route (A B A B; 299 = run 282 is void, it started with 281's autosave) |
+| 305-306 | 1080 Ti | preloads (every pipeline made) for ours and the pack |
+| 307-312 | 1080 Ti | spots route: ours / pack as shipped, alternated twice; pack with our settings; ours with the pack's |
+| 313-317 | 5700 XT | `timed` (below): Vesper warm-up (40 min), then Vesper and ours alternated twice (25 min each) |
+
+**`timed` runs** (a bench kind added for Vesper, which has no beacon and no route): the run lasts `hold` s from
+launch; Enter is pressed every 5 s from 40 s to 900 s (ydotool, to the focused game window) to get through the
+front end and the prologue's prompts; measured over the last 480 s. Not spot-gated: the frames the Vulkan
+screenshot layer takes (folder in the log's `# snapshots=` line) show where each run was. Ours runs on the same
+harness so the two are compared like for like. Vesper's results come from its `VESPER_FRAME_CSV` (every frame).
+
+## Bench changes made for this
+
+- Every run starts with no story save: a new game autosaves at the prologue's start (SARC0015) and the next run
+  then loaded it. `Watch.clear_saves` moves `SARC*` out of the run's data folder into
+  `work/save-backup-bench/run-<N>/` before launch (the user's own saves are in `work/save-backup-20261209/`).
+- run.sh: `LARP_DATA_DIR` from the caller; `vesper.exe` in a build folder without larp.exe, with its own cache,
+  data and frame CSV under `work/vesper/` and `work/logs/`.
+- bench.py: the `timed` kind; pkill covers vesper.exe; before a launch of a build with meshemu-conv,
+  `tools/bench/meshemu-corner.sh` (the pack launcher's pre-launch "corner" conversion, ported from PowerShell).
+
+## Caveats
+
+- The forks are built for Windows (native D3D12 and the Agility SDK); here they run on vkd3d-proton.
+- Vesper's timed windows are where the game was after ~16 min of Enter presses, not a fixed place; check its
+  frames before comparing numbers.
+- meshemu converts shaders in the background on its first runs; the corner pass runs before each launch.
+  Pascal's second pair of runs is nearer its steady state than the first.

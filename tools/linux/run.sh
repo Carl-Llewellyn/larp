@@ -42,7 +42,11 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$profile" = ship ]; then bin="$LARP_RELEASE/bin"; else bin="$LARP_WORK/bin-$profile"; fi
-[ -f "$bin/larp.exe" ] || { echo "no $bin/larp.exe: run tools/linux/build.sh $profile" >&2; exit 1; }
+# The program: larp.exe; or vesper.exe (another runtime, same `run <title> --execute -- ...` command line)
+# in a folder that has no larp.exe.
+exe=larp.exe
+[ -f "$bin/larp.exe" ] || [ ! -f "$bin/vesper.exe" ] || exe=vesper.exe
+[ -f "$bin/$exe" ] || { echo "no $bin/larp.exe: run tools/linux/build.sh $profile" >&2; exit 1; }
 LARP_GPU="$LARP_GPU" "$(dirname "$0")/prefix.sh" >/dev/null
 
 winpath() { echo "Z:${1//\//\\}"; }
@@ -50,7 +54,8 @@ mkdir -p "$LARP_WORK"/{cache,data,logs,profiles}
 
 # Only the switches set here or exported by the caller.
 export LARP_CACHE_DIR="$(winpath "$LARP_WORK/cache")"
-export LARP_DATA_DIR="$(winpath "$LARP_WORK/data")"
+# LARP_DATA_DIR (a Windows path) may be given: another settings.ini (and saves) for a comparison run.
+export LARP_DATA_DIR="${LARP_DATA_DIR:-$(winpath "$LARP_WORK/data")}"
 export LARP_FRAME_RATE="$rate"
 export LARP_DLSS_PATH="$(winpath "$bin/dlss")"
 export LARP_FSR_PATH="$(winpath "$bin/fsr")"
@@ -131,19 +136,27 @@ fi
 
 stamp="$(date +%Y%m%d-%H%M%S)"
 log="$LARP_WORK/logs/play-$stamp.log"
+if [ "$exe" = vesper.exe ]; then
+    # Vesper's own folders (never larp's), and a CSV of every frame.
+    mkdir -p "$LARP_WORK/vesper/cache" "$LARP_WORK/vesper/data"
+    export VESPER_GAME_DIR="${VESPER_GAME_DIR:-$(winpath "$(dirname "$(larp_title_exe)")")}"
+    export VESPER_CACHE_DIR="${VESPER_CACHE_DIR:-$(winpath "$LARP_WORK/vesper/cache")}"
+    export VESPER_DATA_DIR="${VESPER_DATA_DIR:-$(winpath "$LARP_WORK/vesper/data")}"
+    export VESPER_FRAME_CSV="${VESPER_FRAME_CSV:-$(winpath "$LARP_WORK/logs/vesper-frames-$stamp.csv")}"
+fi
 ln -sfn "$(basename "$log")" "$LARP_WORK/logs/play.log"
 {
     echo "# $(date -Is) profile=$profile gpu=$LARP_GPU build=$(cat "$bin/BUILD.txt" 2>/dev/null || echo ?)"
-    echo "# larp.exe ${args[*]}"
-    env | grep -E "^(LARP_|VKD3D_|DXVK_|RADV_|MESA_|__GL_|VK_|WINE)" | sort | sed 's/^/# /'
+    echo "# $exe ${args[*]}"
+    env | grep -E "^(LARP_|VESPER_|VKD3D_|DXVK_|RADV_|MESA_|__GL_|VK_|WINE)" | sort | sed 's/^/# /'
 } > "$log"
 echo "log: $log"
 
 cd "$LARP_WORK"
-launch=("$WINE" "$bin/larp.exe" "${args[@]}")
+launch=("$WINE" "$bin/$exe" "${args[@]}")
 if [ "$gdb" = 1 ]; then
     echo "gdb server: attach with  gdb -ex 'target extended-remote :2345'  (or tools/linux/attach.sh)"
-    launch=(winedbg --gdb --port 2345 --no-start "$bin/larp.exe" "${args[@]}")
+    launch=(winedbg --gdb --port 2345 --no-start "$bin/$exe" "${args[@]}")
 fi
 code=0
 case "$sampler" in

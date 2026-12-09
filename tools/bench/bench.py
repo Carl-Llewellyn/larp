@@ -137,8 +137,17 @@ def winpath(p):
     return "Z:" + str(p).replace("/", "\\")
 
 
+YDOTOOL_SOCKET = f"/run/user/{os.getuid()}/.larp-bench-ydotool"
+
+
 def bin_dir(profile):
     return WORK / f"bin-{profile}"
+
+
+def program(profile):
+    """The build folder's program: larp.exe, or vesper.exe in a folder without one (tools/linux/run.sh)."""
+    d = bin_dir(profile)
+    return d / "larp.exe" if (d / "larp.exe").exists() or not (d / "vesper.exe").exists() else d / "vesper.exe"
 
 
 def sha_file(path, n=16):
@@ -184,7 +193,7 @@ def fingerprint(p):
     except (OSError, ValueError, KeyError):
         lib = "?"
     wine = subprocess.run(["wine", "--version"], capture_output=True, text=True).stdout.strip()
-    exe = bin_dir(p["profile"]) / "larp.exe"
+    exe = program(p["profile"])
     return {
         "larp_exe": sha_file(exe, 64), "vk_icd": icd, "vk_driver": f"{lib}@{sha_file(lib)}",
         "vkd3d": sha_file(Path(vkd3d) / "d3d12core.dll"), "dxvk": sha_file(Path(dxvk) / "dxgi.dll"), "wine": wine,
@@ -251,6 +260,11 @@ class Watch:
     def tune(self):
         """For the run: CPU governor performance; on AMD runs, amdgpu's 3D_FULL_SCREEN power profile.
         What was set is put back by untune()."""
+        if self.kind == "timed" and self.p.get("keys"):
+            Path(YDOTOOL_SOCKET).unlink(missing_ok=True)
+            self.ydotoold = subprocess.Popen(["ydotoold", "--socket-path", YDOTOOL_SOCKET, "--socket-own",
+                                              f"{os.getuid()}:{os.getgid()}"],
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         old = {p: p.read_text().strip() for p in cpu_policies()}
         for p in old:
             sudo_write(p, "performance")
@@ -269,14 +283,37 @@ class Watch:
         self.mark("tuned", f"cpu governor {gov}; amd power profile {prof or 'untouched (NVIDIA run)'}")
 
     def untune(self):
+        if getattr(self, "ydotoold", None) is not None:
+            self.ydotoold.terminate()
+            self.ydotoold = None
         for path, value in reversed(self.tuned):
             sudo_write(path, value)
         self.tuned = []
+
+    def clear_saves(self, env):
+        """Every run starts with no story save (the user's rule, 2026-12-09): a new game autosaves at the
+        prologue's start (SARC0015), so the next run would load it instead. Story saves (SARC*) in the run's
+        data folder are moved to work/save-backup-bench/run-<N>/; the profile and settings stay."""
+        d = env.get("LARP_DATA_DIR")
+        data = Path(d[2:].replace("\\", "/")) if d and d[:2].upper() == "Z:" else WORK / "data"
+        moved = []
+        for s in data.glob("*/saves/*/*/SARC*"):
+            dest = WORK / "save-backup-bench" / f"run-{self.run}" / s.relative_to(data)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(s), str(dest))
+            moved.append(s.name)
+        self.mark("saves", f"{data}: moved {', '.join(moved) or 'none'} out (every run starts with no story save)")
 
     def start(self):
         env = dict(os.environ)
         env.update(session_env())
         env.update(self.p.get("env", {}))
+        self.clear_saves(env)
+        if (bin_dir(self.p["profile"]) / "meshemu" / "tools" / "meshemu-conv.exe").exists():
+            # pascal-gtx10's pack: its launcher runs the meshemu "corner" conversion before every launch.
+            r = subprocess.run([str(Path(__file__).with_name("meshemu-corner.sh")), str(bin_dir(self.p["profile"]))],
+                               capture_output=True, text=True, timeout=3600)
+            self.mark("meshemu", (r.stdout.strip().splitlines() or ["?"])[-1][:300])
         env["LARP_BEACON"] = winpath(self.beacon)
         env["LARP_INPUT_CONTROL"] = winpath(self.control)
         env.setdefault("LARP_ROUTE", "watch")  # the control gate in the beacon, on every run
@@ -462,6 +499,8 @@ class Watch:
             return "stopped by request"
         if elapsed > self.p.get("timeout", 1800):
             return "timeout"
+        if self.kind == "timed":
+            return "reached timed" if elapsed >= self.p.get("hold", 1200) else None
         if self.last_beacon_t is not None and time.time() - self.last_beacon_change > 120:
             return "hung (beacon not updated for 120 s)"
         if self.last_beacon_t is None and elapsed > 300:
@@ -735,8 +774,23 @@ class Watch:
             proc.kill()
         self.export_tracy(self.tracy_out)
 
+    def timed_keys(self):
+        """A `timed` run's key presses, by the clock from launch (no state to go by)."""
+        elapsed = time.time() - self.t0
+        for i, (a, b, every, code) in enumerate(self.p.get("keys", [])):
+            last = getattr(self, "key_last", {}).get(i, 0)
+            if a <= elapsed <= b and elapsed - last >= every:
+                self.key_last = getattr(self, "key_last", {}); self.key_last[i] = elapsed
+                r = subprocess.run(["ydotool", "key", f"{code}:1", f"{code}:0"], capture_output=True, text=True,
+                                   env={**os.environ, "YDOTOOL_SOCKET": YDOTOOL_SOCKET})
+                self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, elapsed, "input",
+                               f"key {code} (timed){'' if r.returncode == 0 else ' FAILED: ' + r.stderr.strip()[:80]}"))
+
     def drive(self):
         """Input the run's kind asks for, decided from the beacon's state only."""
+        if self.kind == "timed":
+            self.timed_keys()
+            return
         self.control_step()
         self.replay_step()
         self.route_profile_step()
@@ -788,7 +842,7 @@ class Watch:
                 except subprocess.TimeoutExpired:
                     pass
         # Wine leaves its server; the title's process is ours to end if it outlived run.sh.
-        subprocess.run(["pkill", "-f", r"bin-[^/ ]+/larp\.exe"], check=False)
+        subprocess.run(["pkill", "-f", r"bin-[^/ ]+/(larp|vesper)\.exe"], check=False)
 
     def x_display_event(self):
         try:
@@ -906,6 +960,10 @@ KINDS = {
     "warm": {"until": "pipelines_done", "timeout": 2400},
     # LARP_PRELOAD=1: larp makes every listed pipeline, writes the blobs and exits by itself (no input, no world).
     "preload": {"timeout": 150000, "env": {"LARP_PRELOAD": "1"}},
+    # No beacon needed (another runtime such as Vesper, or any build): `hold` seconds from launch, Enter (linux
+    # keycode 28) every 5 s from 40 s to 900 s to get through the front end and the prologue's prompts.
+    # Results: the program's own frame log (larp's host reports; Vesper's VESPER_FRAME_CSV) and snapshots.
+    "timed": {"timeout": 7200, "hold": 1500, "keys": [[40, 900, 5, 28]]},
     "smoke": {"until": "front", "timeout": 600},
     "explore": {"until": "in_area", "timeout": 3600},
     "enter": {"until": "in_game", "hold": 90, "drive": "enter_game", "timeout": 3600},
