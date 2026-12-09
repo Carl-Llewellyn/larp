@@ -55,6 +55,20 @@ pub(crate) fn mesh_runs() -> bool {
     env_bool(&ON, "LARP_MESH_RUNS", "one prep pass a run of single-record indirect mesh dispatches")
 }
 
+/// Each dispatch of a run (`crate::mesh_emu::Run`) writes its own part of the output, so its
+/// compute step does not wait for the draw before it: on unless `LARP_MESH_REGIONS=0`.
+pub(crate) fn mesh_regions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_REGIONS", "each mesh dispatch of a run its own part of the output")
+}
+
+/// `LARP_MESH_REGION_CHECK=1`: the count of a run's dispatches cut short because the output was
+/// full (`crate::mesh_emu` regions) is read back at each run's end and logged when it grows.
+pub(crate) fn mesh_region_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_REGION_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Mesh vertex mode (`crate::pipeline::host` `mesh_emulation`): off unless `LARP_MESH_FAST=1`.
 pub(crate) fn mesh_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
