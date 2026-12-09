@@ -137,6 +137,8 @@ def winpath(p):
     return "Z:" + str(p).replace("/", "\\")
 
 
+# The prison-start autosave every run starts from (Watch.clear_saves).
+KEPT_SAVE = "SARC0015~"
 YDOTOOL_SOCKET = f"/run/user/{os.getuid()}/.larp-bench-ydotool"
 
 
@@ -291,18 +293,21 @@ class Watch:
         self.tuned = []
 
     def clear_saves(self, env):
-        """Every run starts with no story save (the user's rule, 2026-12-09): a new game autosaves at the
-        prologue's start (SARC0015), so the next run would load it instead. Story saves (SARC*) in the run's
-        data folder are moved to work/save-backup-bench/run-<N>/; the profile and settings stay."""
+        """Every run starts from the same save: the autosave a new game makes as the prison sequence begins
+        (SARC0015; one dialogue to skip from there). Any other story save (the user's own, SARC0000 and up) is
+        moved out of the run's data folder to work/save-backup-bench/run-<N>/ (user, 2026-12-09)."""
         d = env.get("LARP_DATA_DIR")
         data = Path(d[2:].replace("\\", "/")) if d and d[:2].upper() == "Z:" else WORK / "data"
         moved = []
         for s in data.glob("*/saves/*/*/SARC*"):
+            if s.name.startswith(KEPT_SAVE):
+                continue
             dest = WORK / "save-backup-bench" / f"run-{self.run}" / s.relative_to(data)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(s), str(dest))
             moved.append(s.name)
-        self.mark("saves", f"{data}: moved {', '.join(moved) or 'none'} out (every run starts with no story save)")
+        kept = [s.name for s in data.glob(f"*/saves/*/*/{KEPT_SAVE}*")]
+        self.mark("saves", f"{data}: kept {', '.join(kept) or 'NO prison-start autosave'}; moved {', '.join(moved) or 'nothing'} out")
 
     def start(self):
         env = dict(os.environ)
