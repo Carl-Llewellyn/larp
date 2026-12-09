@@ -1040,6 +1040,109 @@ mod copy_runs_tests {
     }
 }
 
+/// Diagnostics: the shape of the copies the copy queue is sent, after joining
+/// ([`copy_stream`]), each against the copy before it in its run: [0] the
+/// same destination right after it (joinable but for its source), [1] the same
+/// destination within 256 bytes after it, [2] within 4 KiB after it, [3]
+/// anything else; then by size: [4] up to 64 bytes, [5] 256, [6] 4 KiB, [7] more.
+#[cfg(feature = "diagnostics")]
+static COPY_SHAPE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(feature = "diagnostics")]
+fn copy_shape(prev: &mut Option<(usize, u64)>, to: usize, at: u64, len: u64) {
+    let place = match *prev {
+        Some((p, end)) if p == to && at == end => 0,
+        Some((p, end)) if p == to && at > end && at - end <= 256 => 1,
+        Some((p, end)) if p == to && at > end && at - end <= 4096 => 2,
+        _ => 3,
+    };
+    let size = match len {
+        0..=64 => 4,
+        65..=256 => 5,
+        257..=4096 => 6,
+        _ => 7,
+    };
+    COPY_SHAPE[place].fetch_add(1, Ordering::Relaxed);
+    COPY_SHAPE[size].fetch_add(1, Ordering::Relaxed);
+    *prev = Some((to, at + len));
+}
+
+/// Diagnostics: the copy queue's busy time, seen from the PC: for each fence
+/// signal ([`Host::signal_copies`]), from when the first copy behind it was sent
+/// (or the signal before it was reached, if later) until the fence reached it,
+/// noted by a thread waiting on it. [0] microseconds, [1] signals noted.
+#[cfg(feature = "diagnostics")]
+static COPY_BUSY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+struct CopyClock {
+    fence: ID3D12Fence,
+    /// Signals not yet reached: (value, when its first copy was sent).
+    queue: Mutex<(std::collections::VecDeque<(u64, std::time::Instant)>, Option<std::time::Instant>)>,
+    more: std::sync::Condvar,
+}
+
+#[cfg(feature = "diagnostics")]
+static COPY_CLOCK: OnceLock<CopyClock> = OnceLock::new();
+
+/// Copies go to the copy queue: the first since its last signal starts its busy time.
+#[cfg(feature = "diagnostics")]
+fn copy_clock_sent() {
+    if let Some(clock) = COPY_CLOCK.get() {
+        let mut q = clock.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.1.get_or_insert_with(std::time::Instant::now);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn copy_clock_signalled(fence: &ID3D12Fence, value: u64) {
+    let clock = COPY_CLOCK.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("larp copy clock".into()).spawn(copy_clock_thread);
+        CopyClock { fence: fence.clone(), queue: Mutex::new((Default::default(), None)), more: Default::default() }
+    });
+    let mut q = clock.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let first = q.1.take().unwrap_or_else(std::time::Instant::now);
+    q.0.push_back((value, first));
+    clock.more.notify_one();
+}
+
+#[cfg(feature = "diagnostics")]
+fn copy_clock_thread() {
+    // SAFETY: a plain event of our own.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    let clock = loop {
+        if let Some(c) = COPY_CLOCK.get() {
+            break c;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let mut last: Option<std::time::Instant> = None;
+    loop {
+        let (value, first) = {
+            let mut q = clock.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(v) = q.0.pop_front() {
+                    break v;
+                }
+                q = clock.more.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // SAFETY: a plain query; the fence and this thread's event.
+        unsafe {
+            if clock.fence.GetCompletedValue() < value && clock.fence.SetEventOnCompletion(value, event).is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+        }
+        let done = std::time::Instant::now();
+        let from = last.map_or(first, |l| l.max(first));
+        COPY_BUSY[0].fetch_add(done.saturating_duration_since(from).as_micros() as u64, Ordering::Relaxed);
+        COPY_BUSY[1].fetch_add(1, Ordering::Relaxed);
+        last = Some(done);
+    }
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -1077,6 +1180,27 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[0]),
         n(waits[1]),
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let s: [u64; 8] = std::array::from_fn(|i| COPY_SHAPE[i].swap(0, Ordering::Relaxed));
+        let busy = COPY_BUSY.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        copy_say!(
+            "the copy queue's copies per frame by place: right after the copy before into the same buffer {:.1}, \
+             within 256 bytes after it {:.1}, within 4 KiB {:.1}, elsewhere {:.1}; by size: up to 64 bytes {:.1}, \
+             256 {:.1}, 4 KiB {:.1}, more {:.1}; the copy queue busy (seen from the PC) {:.2} ms a frame over {:.1} \
+             signals",
+            n(s[0]),
+            n(s[1]),
+            n(s[2]),
+            n(s[3]),
+            n(s[4]),
+            n(s[5]),
+            n(s[6]),
+            n(s[7]),
+            busy[0] as f64 / 1e3 / frames,
+            n(busy[1]),
+        );
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -8391,12 +8515,18 @@ impl Host {
         if count == 0 {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        copy_clock_sent();
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+            #[cfg(feature = "diagnostics")]
+            let mut prev = None;
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                #[cfg(feature = "diagnostics")]
+                copy_shape(&mut prev, c.to.as_raw() as usize, c.at, len);
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
             });
@@ -8493,6 +8623,8 @@ impl Host {
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            copy_clock_signalled(&self.copy_fence, value);
         }
     }
 
