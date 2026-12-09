@@ -74,3 +74,18 @@ harness so the two are compared like for like. Vesper's results come from its `V
   frames before comparing numbers.
 - meshemu converts shaders in the background on its first runs; the corner pass runs before each launch.
   Pascal's second pair of runs is nearer its steady state than the first.
+
+## Results
+
+### 5700 XT: ours, merged against pre-merge (spots route, fps median of host reports)
+
+| spot | pre-merge 281 | pre-merge 284 | merged 283 | merged 285 |
+|---|---|---|---|---|
+| street | 12.6 | 11.6 | 12.5 | 12.3 |
+| towers | 17.9 | 17.6 | 18.1 | 17.3 |
+| overpass | 11.4 | 11.8 | 11.6 | 11.7 |
+| underpass | 14.9 | 15.2 | 15.2 | 14.8 |
+
+No difference beyond run-to-run spread (up to 1 fps at street between two runs of one build): upstream's 85
+commits neither help nor hurt here. Every run started with no story save and held all four spots (track).
+Run 282 (merged, started with 281's autosave) is left out.
