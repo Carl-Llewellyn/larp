@@ -1056,6 +1056,9 @@ fn copy_shape(prev: &mut Option<(usize, u64)>, to: usize, at: u64, len: u64) {
         Some((p, end)) if p == to && at > end && at - end <= 4096 => 2,
         _ => 3,
     };
+    if place == 3 {
+        BATCH_CUR[4].fetch_add(1, Ordering::Relaxed);
+    }
     let size = match len {
         0..=64 => 4,
         65..=256 => 5,
@@ -1104,6 +1107,39 @@ unsafe impl Sync for CopyStamps {}
 
 #[cfg(feature = "diagnostics")]
 static COPY_STAMPS: OnceLock<Option<CopyStamps>> = OnceLock::new();
+
+/// Diagnostics: the copy batch being sent (behind the fence's last signal): [0] copies, [1] bytes,
+/// [2] runs, [3] lists sent, [4] copies "elsewhere" (not ahead of the one before in its run).
+#[cfg(feature = "diagnostics")]
+static BATCH_CUR: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Diagnostics, `LARP_COPY_BATCHES=<file>` with `LARP_COPY_STAMPS`: a row per copy batch once it ran,
+/// its shape and its stamps; and the batches signalled and not yet written, with their shapes.
+#[cfg(feature = "diagnostics")]
+struct BatchLog {
+    out: std::io::BufWriter<std::fs::File>,
+    pending: std::collections::VecDeque<(u64, [u64; 5])>,
+}
+
+#[cfg(feature = "diagnostics")]
+static BATCH_LOG: OnceLock<Option<Mutex<BatchLog>>> = OnceLock::new();
+
+#[cfg(feature = "diagnostics")]
+fn batch_log() -> Option<&'static Mutex<BatchLog>> {
+    BATCH_LOG
+        .get_or_init(|| {
+            let path = std::env::var("LARP_COPY_BATCHES").ok().filter(|p| !p.trim().is_empty())?;
+            let file = std::fs::File::create(path.trim())
+                .map_err(|e| tracing::warn!(error = %e, path, "copy batches: no file"))
+                .ok()?;
+            let mut out = std::io::BufWriter::new(file);
+            use std::io::Write;
+            let _ = writeln!(out, "value,copies,bytes,runs,lists,elsewhere,began,done");
+            tracing::info!(path, "copy batches written (LARP_COPY_BATCHES)");
+            Some(Mutex::new(BatchLog { out, pending: Default::default() }))
+        })
+        .as_ref()
+}
 
 #[cfg(feature = "diagnostics")]
 fn copy_stamps_wanted() -> bool {
@@ -1187,8 +1223,33 @@ impl Host {
     fn copy_stamp(&self, value: u64) {
         let Some(st) = self.copy_stamps() else { return };
         let slot = (value % COPY_STAMP_SLOTS) as u32;
+        let shape: [u64; 5] = std::array::from_fn(|i| BATCH_CUR[i].swap(0, Ordering::Relaxed));
         if self.copy_stamp_at(st, value, 2 * slot) {
             st.values[slot as usize].store(value, Ordering::Release);
+            if let Some(log) = batch_log() {
+                let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                log.pending.push_back((value, shape));
+                // SAFETY: a plain query.
+                let done = unsafe { self.copy_fence.GetCompletedValue() };
+                let mut wrote = false;
+                while let Some(&(v, s)) = log.pending.front() {
+                    if v > done {
+                        break;
+                    }
+                    log.pending.pop_front();
+                    let ended = copies_done_at_raw(st, v);
+                    let began = copies_began_at(v).map(|(_, b)| b);
+                    if let (Some(b), Some(e)) = (began, ended) {
+                        use std::io::Write;
+                        let _ = writeln!(log.out, "{v},{},{},{},{},{},{b},{e}", s[0], s[1], s[2], s[3], s[4]);
+                        wrote = true;
+                    }
+                }
+                if wrote {
+                    use std::io::Write;
+                    let _ = log.out.flush();
+                }
+            }
         }
     }
 
@@ -1327,6 +1388,18 @@ pub(crate) fn copies_done_at(value: u64, queue_hz: u64) -> Option<u64> {
     // SAFETY: a plain query.
     let copy_hz = unsafe { host.copy_queue.GetTimestampFrequency().ok()? };
     (ticks != 0 && copy_hz == queue_hz).then_some(ticks)
+}
+
+/// The end stamp of the batch behind copy-fence `value`, if stamped (its fence passed `value`).
+#[cfg(feature = "diagnostics")]
+fn copies_done_at_raw(st: &CopyStamps, value: u64) -> Option<u64> {
+    let slot = (value % COPY_STAMP_SLOTS) as usize;
+    if st.values[slot].load(Ordering::Acquire) != value {
+        return None;
+    }
+    // SAFETY: inside the mapped read-back buffer; written before the fence passed `value`.
+    let ticks = unsafe { std::ptr::read_volatile(st.mapped.add(2 * slot)) };
+    (ticks != 0).then_some(ticks)
 }
 
 /// When the batch of copies behind copy-fence `value` was sent (through our clock) and began on the
@@ -8799,6 +8872,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         copy_clock_sent();
+        #[cfg(feature = "diagnostics")]
+        BATCH_CUR[2].fetch_add(count as u64, Ordering::Relaxed);
         // Diagnostics: the first copies behind the fence's last signal; their first list takes the
         // batch's start stamp (`LARP_COPY_STAMPS`).
         #[cfg(feature = "diagnostics")]
@@ -8814,6 +8889,11 @@ impl Host {
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
                 #[cfg(feature = "diagnostics")]
                 copy_shape(&mut prev, c.to.as_raw() as usize, c.at, len);
+                #[cfg(feature = "diagnostics")]
+                {
+                    BATCH_CUR[0].fetch_add(1, Ordering::Relaxed);
+                    BATCH_CUR[1].fetch_add(len, Ordering::Relaxed);
+                }
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
             });
@@ -8862,6 +8942,8 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                #[cfg(feature = "diagnostics")]
+                BATCH_CUR[3].fetch_add(1, Ordering::Relaxed);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8899,6 +8981,8 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            #[cfg(feature = "diagnostics")]
+            BATCH_CUR[3].fetch_add(1, Ordering::Relaxed);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
