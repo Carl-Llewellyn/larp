@@ -575,6 +575,19 @@ pub(crate) const WAIT_FETCH: u8 = 4;
 /// lists were last sent to it.
 static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 
+/// Diagnostics: the copy-fence value each host queue was last put behind since a submission's
+/// first lists were sent to it ([`behind_copy_value`]).
+#[cfg(feature = "diagnostics")]
+static COPY_VALUE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Diagnostics: host queue `queue` was put behind copy-fence `value` (with [`behind`]'s `WAIT_COPY`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn behind_copy_value(queue: usize, value: u64) {
+    if times() {
+        COPY_VALUE[queue].fetch_max(value, Ordering::Relaxed);
+    }
+}
+
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
@@ -604,6 +617,8 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    /// Diagnostics: the copy-fence value it was put behind (0: none).
+    copy: u64,
 }
 
 impl Sending {
@@ -614,6 +629,10 @@ impl Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            #[cfg(feature = "diagnostics")]
+            copy: COPY_VALUE[queue].swap(0, Ordering::Relaxed),
+            #[cfg(not(feature = "diagnostics"))]
+            copy: 0,
         }
     }
 }
@@ -621,7 +640,7 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, copy: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -637,6 +656,8 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
         WAITS[queue].store(0, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        COPY_VALUE[queue].store(0, Ordering::Relaxed);
     }
 }
 
@@ -877,6 +898,14 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+    /// Diagnostics (`LARP_COPY_STAMPS`), of `sent_behind[WAIT_COPY]`: the time the copies waited for
+    /// were still running on the card; the time after they were done; stretches whose copies had no
+    /// stamp; and by how long after the copies were done the submission began: [0] under 50 us,
+    /// [1] under 200 us, [2] under 1 ms, [3] later, [4] the copies done after it began (clocks off).
+    copy_running: Sum,
+    copy_done: Sum,
+    copy_unstamped: Sum,
+    copy_lag: [Sum; 5],
 }
 
 impl Sum {
@@ -901,7 +930,7 @@ const SENT_LATE_MS: u64 = 1;
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, late: u64, hz: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
@@ -927,6 +956,27 @@ fn between(queue: usize, late: u64) -> Gaps {
                 if lead < late {
                     gaps.sent_late[behind].add(s.start - cut);
                 }
+                #[cfg(feature = "diagnostics")]
+                if s.sent.behind & WAIT_COPY != 0 && s.sent.copy != 0 {
+                    match crate::host::copies_done_at(s.sent.copy, hz) {
+                        Some(done) => {
+                            let running = done.clamp(cut, s.start) - cut;
+                            gaps.copy_running.add(running);
+                            gaps.copy_done.add(s.start - cut - running);
+                            let us = |u: u64| hz * u / 1_000_000;
+                            let k = if done > s.start {
+                                4
+                            } else {
+                                let lag = s.start - done;
+                                if lag < us(50) { 0 } else if lag < us(200) { 1 } else if lag < us(1000) { 2 } else { 3 }
+                            };
+                            gaps.copy_lag[k].add((s.start - cut).max(1));
+                        }
+                        None => gaps.copy_unstamped.add((s.start - cut).max(1)),
+                    }
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = hz;
                 s.start - cut
             };
             if had > 0 {
@@ -971,7 +1021,7 @@ pub(crate) fn report() {
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), hz.unwrap_or(0));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -1020,6 +1070,36 @@ pub(crate) fn report() {
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
+        #[cfg(feature = "diagnostics")]
+        if gaps.copy_running.stretches + gaps.copy_done.stretches + gaps.copy_unstamped.stretches > 0 {
+            let l = gaps.copy_lag;
+            tracing::info!(
+                "copy queue stamps{tag} (LARP_COPY_STAMPS), per frame over {frames:.0} frames: of the time submissions \
+                 stood sent behind a wait for the copy queue, {:.3} ms while the copies waited for still ran on the card \
+                 ({} stretches, longest {:.3} ms) and {:.3} ms after they were done ({} stretches); {:.3} ms in {} \
+                 stretches with no stamp; stretches by how long after the copies were done the submission began: \
+                 under 50 us {} ({:.3} ms), under 200 us {} ({:.3} ms), under 1 ms {} ({:.3} ms), later {} ({:.3} ms), \
+                 copies done after it began (clocks off) {}; signals not stamped {}",
+                ms(gaps.copy_running.ticks) / frames,
+                gaps.copy_running.stretches,
+                ms(gaps.copy_running.longest),
+                ms(gaps.copy_done.ticks) / frames,
+                gaps.copy_done.stretches,
+                ms(gaps.copy_unstamped.ticks) / frames,
+                gaps.copy_unstamped.stretches,
+                l[0].stretches, ms(l[0].ticks) / frames,
+                l[1].stretches, ms(l[1].ticks) / frames,
+                l[2].stretches, ms(l[2].ticks) / frames,
+                l[3].stretches, ms(l[3].ticks) / frames,
+                l[4].stretches,
+                crate::host::copy_stamps_skipped(),
+            );
+            if queue == crate::queues::GRAPHICS
+                && let Some(h) = crate::host::host_if_initialized()
+            {
+                h.copy_clock_line();
+            }
+        }
         // What the read-backs of all the lists took, by those measured.
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         (read.ticks, read.stretches) = (read.ticks * PROBE_EVERY, read.stretches * PROBE_EVERY);
