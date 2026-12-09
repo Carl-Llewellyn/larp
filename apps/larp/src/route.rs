@@ -883,6 +883,28 @@ struct Drive {
     last_reseat: Option<Instant>,
 }
 
+impl Phase {
+    /// Its name in the track ([`track`]), and the spot it is at.
+    fn label(&self) -> (&'static str, Option<usize>) {
+        match self {
+            Phase::WaitPlayer => ("wait_player", None),
+            Phase::Settle(_) => ("settle", None),
+            Phase::Setup => ("setup", None),
+            Phase::FlyGround(_) => ("fly_ground", None),
+            Phase::FlySpawn(_) => ("fly_spawn", None),
+            Phase::Fly(_) => ("fly", None),
+            Phase::DriveGround(_) => ("drive_ground", None),
+            Phase::DriveSpawn(..) => ("drive_spawn", None),
+            Phase::Drive(_) => ("drive", None),
+            Phase::SpotGround(i, _) => ("spot_ground", Some(*i)),
+            Phase::SpotSettle(i, _) => ("spot_settle", Some(*i)),
+            Phase::SpotHold(i, _) => ("spot_hold", Some(*i)),
+            Phase::SpotWalk(i, _) => ("spot_walk", Some(*i)),
+            Phase::Stopped => ("stopped", None),
+        }
+    }
+}
+
 struct Driver {
     route: Route,
     phase: Phase,
@@ -1459,11 +1481,62 @@ fn tick() {
         return;
     }
     LAST_FRAME.store(frame, Ordering::Relaxed);
+    track(frame, &driver.phase);
     if let Err(e) = driver.step() {
         driver.phase = Phase::Stopped;
         drop(state);
         stop(&e);
     }
+}
+
+/// The track (`LARP_ROUTE_TRACK`, a file): where the player is, a few times a second, as
+/// `secs,frame,phase,spot,x,y,z` lines; seconds from the track's first line, the game's frame
+/// count, the route's phase and its spot (if any). It shows a run that left its route: the
+/// story taking the player somewhere else, a fall, a teleport. `LARP_ROUTE_TRACK_MS`: the
+/// spacing, default 250.
+struct Track {
+    out: std::io::BufWriter<std::fs::File>,
+    start: Instant,
+    last: Option<Instant>,
+    every: Duration,
+}
+
+static TRACK: Mutex<Option<Option<Track>>> = Mutex::new(None);
+
+fn track(frame: i64, phase: &Phase) {
+    use std::io::Write;
+    let mut slot = TRACK.lock().unwrap_or_else(|e| e.into_inner());
+    let t = slot.get_or_insert_with(|| {
+        let path = std::env::var("LARP_ROUTE_TRACK").ok().filter(|v| !v.trim().is_empty())?;
+        let every = std::env::var("LARP_ROUTE_TRACK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250);
+        match std::fs::File::create(&path) {
+            Ok(f) => {
+                let mut out = std::io::BufWriter::new(f);
+                let _ = writeln!(out, "secs,frame,phase,spot,x,y,z");
+                tracing::info!(path, every_ms = every, "bench route: track");
+                Some(Track { out, start: Instant::now(), last: None, every: Duration::from_millis(every) })
+            }
+            Err(e) => {
+                tracing::warn!(path, "bench route: track not written: {e}");
+                None
+            }
+        }
+    });
+    let Some(t) = t.as_mut() else {
+        return;
+    };
+    let now = Instant::now();
+    if t.last.is_some_and(|l| now - l < t.every) {
+        return;
+    }
+    t.last = Some(now);
+    let Ok((x, y, z)) = player().and_then(|me| if me.valid() { coords(me) } else { Ok((f32::NAN, f32::NAN, f32::NAN)) }) else {
+        return;
+    };
+    let (name, spot) = phase.label();
+    let spot = spot.and_then(|i| bench::spots().get(i)).map_or("", |s| s.name.as_str());
+    let _ = writeln!(t.out, "{:.3},{frame},{name},{spot},{x:.2},{y:.2},{z:.2}", (now - t.start).as_secs_f64());
+    let _ = t.out.flush();
 }
 
 /// Ends the route after `e`: a run that had started keeps its route label

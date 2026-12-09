@@ -302,6 +302,9 @@ class Watch:
         if env.get("LARP_ROUTE") != "watch":
             self.go_file = BENCH / f"go-{self.run}"
             env["LARP_ROUTE_GO"] = winpath(self.go_file)
+            # where the player is, 4 times a second (route.rs `track`): shows a run that left its route
+            env.setdefault("LARP_ROUTE_TRACK", winpath(self.cap / "track.csv"))
+            self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "track", str(self.cap / "track.csv"), time.time()))
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
