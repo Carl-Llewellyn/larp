@@ -1,0 +1,369 @@
+diff --git a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
+index f71ace0..0fa2939 100644
+--- a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
++++ b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
+@@ -662,7 +662,8 @@ set_ms_final_output_counts(nir_builder *b,
+    if (s->options->rasterizer_discard) {
+       nir_def *zero = nir_imm_int(b, 0);
+ 
+-      ac_nir_ngg_alloc_vertices_and_primitives(b, zero, zero, false);
++      /* larp: GFX10 hangs on a subgroup with no primitives (mesh shaders on RDNA1 with larp's patch). */
++      ac_nir_ngg_alloc_vertices_and_primitives(b, zero, zero, s->ac->has_ngg_fully_culled_bug);
+       *out_num_vtx = *out_num_prm = zero;
+       return;
+    }
+@@ -681,7 +682,7 @@ set_ms_final_output_counts(nir_builder *b,
+ 
+    if (s->hw_workgroup_size <= s->wave_size) {
+       /* Single-wave mesh shader workgroup. */
+-      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, false);
++      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, s->ac->has_ngg_fully_culled_bug);
+       return;
+    }
+ 
+@@ -699,7 +700,7 @@ set_ms_final_output_counts(nir_builder *b,
+        * allocating space for vertices/primitives.
+        */
+       nir_if *if_wave_0 = nir_push_if(b, nir_ieq_imm(b, nir_load_subgroup_id(b), 0));
+-      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, false);
++      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, s->ac->has_ngg_fully_culled_bug);
+       nir_pop_if(b, if_wave_0);
+       return;
+    }
+@@ -724,7 +725,7 @@ set_ms_final_output_counts(nir_builder *b,
+                             .memory_semantics = NIR_MEMORY_ACQ_REL,
+                             .memory_modes = nir_var_mem_shared);
+ 
+-      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, false);
++      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, s->ac->has_ngg_fully_culled_bug);
+    }
+    nir_push_else(b, if_wave_0);
+    {
+diff --git a/src/amd/vulkan/nir/radv_nir.h b/src/amd/vulkan/nir/radv_nir.h
+index b46406a..d510f30 100644
+--- a/src/amd/vulkan/nir/radv_nir.h
++++ b/src/amd/vulkan/nir/radv_nir.h
+@@ -53,7 +53,7 @@ bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stag
+ bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
+ 
+ bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
+-                                   unsigned num_raster_vertices_per_prim);
++                                   unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level);
+ 
+ bool radv_nir_lower_intrinsics_early(nir_shader *nir, bool lower_view_index_to_zero);
+ 
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
+index 93e49da..51ac811 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
+@@ -16,6 +16,7 @@ typedef struct {
+    bool dynamic_rasterization_samples;
+    unsigned num_rasterization_samples;
+    unsigned num_raster_vertices_per_prim;
++   bool native_vertex_order;
+ } lower_fs_barycentric_state;
+ 
+ static nir_def *
+@@ -141,11 +142,14 @@ lower_line(nir_builder *b, nir_def *p1, nir_def *p2)
+ }
+ 
+ static nir_def *
+-lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2)
++lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2, bool native_vertex_order)
+ {
+    nir_def *v0_bary[3], *v1_bary[3], *v2_bary[3];
+    nir_def *coords[3];
+ 
++   if (native_vertex_order)
++      return nir_vec3(b, nir_fsub(b, nir_fsub_imm(b, 1.0f, p2), p1), p1, p2);
++
+    /* Compute the provoking vertex ID:
+     *
+     * quad_id = thread_id >> 2
+@@ -218,7 +222,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+          }
+          nir_push_else(b, if_line);
+          {
+-            res_triangle = lower_triangle(b, p1, p2);
++            res_triangle = lower_triangle(b, p1, p2, state->native_vertex_order);
+          }
+          nir_pop_if(b, if_line);
+ 
+@@ -239,7 +243,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+             new_dest = lower_line(b, p1, p2);
+          } else {
+             assert(state->num_raster_vertices_per_prim == 3);
+-            new_dest = lower_triangle(b, p1, p2);
++            new_dest = lower_triangle(b, p1, p2, state->native_vertex_order);
+          }
+       }
+    }
+@@ -251,12 +255,13 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+ 
+ bool
+ radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
+-                              unsigned num_raster_vertices_per_prim)
++                              unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level)
+ {
+    lower_fs_barycentric_state state = {
+       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
+       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
+       .num_raster_vertices_per_prim = num_raster_vertices_per_prim,
++      .native_vertex_order = gfx_level < GFX10_3,
+    };
+ 
+    return nir_shader_intrinsics_pass(shader, lower_load_barycentric_coord, nir_metadata_none, &state);
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 6abb751..0541b91 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -3921,7 +3921,8 @@ offset_to_ps_input(const uint32_t offset, const enum radv_ps_in_type type)
+ 
+ static void
+ input_mask_to_ps_inputs(const struct radv_vs_output_info *outinfo, const struct radv_shader *ps, uint32_t input_mask,
+-                        uint32_t *ps_input_cntl, unsigned *ps_offset, const enum radv_ps_in_type default_type)
++                        uint32_t *ps_input_cntl, unsigned *ps_offset, const enum radv_ps_in_type default_type,
++                        bool has_rotate_pc_ptr)
+ {
+    u_foreach_bit (i, input_mask) {
+       const unsigned vs_offset = outinfo->vs_output_param_offset[VARYING_SLOT_VAR0 + i];
+@@ -3930,7 +3931,7 @@ input_mask_to_ps_inputs(const struct radv_vs_output_info *outinfo, const struct
+       if (ps->info.ps.explicit_shaded_mask & BITFIELD_BIT(*ps_offset))
+          type = radv_ps_in_explicit;
+       else if (ps->info.ps.explicit_strict_shaded_mask & BITFIELD_BIT(*ps_offset))
+-         type = radv_ps_in_explicit_strict;
++         type = has_rotate_pc_ptr ? radv_ps_in_explicit_strict : radv_ps_in_explicit;
+       else if (ps->info.ps.float16_hi_shaded_mask & BITFIELD_BIT(*ps_offset))
+          type = radv_ps_in_interpolated_fp16_hi;
+       else if (ps->info.ps.float16_shaded_mask & BITFIELD_BIT(*ps_offset))
+@@ -3969,7 +3970,8 @@ radv_emit_ps_inputs(struct radv_cmd_buffer *cmd_buffer)
+       ps_input_cntl[ps_offset++] =
+          offset_to_ps_input(outinfo->vs_output_param_offset[VARYING_SLOT_CLIP_DIST1], radv_ps_in_interpolated);
+ 
+-   input_mask_to_ps_inputs(outinfo, ps, ps->info.ps.input_mask, ps_input_cntl, &ps_offset, radv_ps_in_flat);
++   input_mask_to_ps_inputs(outinfo, ps, ps->info.ps.input_mask, ps_input_cntl, &ps_offset, radv_ps_in_flat,
++                           pdev->info.gfx_level >= GFX10_3);
+ 
+    /* Potentially per-primitive PS inputs */
+    if (ps->info.ps.viewport_index_input) {
+@@ -3985,7 +3987,8 @@ radv_emit_ps_inputs(struct radv_cmd_buffer *cmd_buffer)
+ 
+    /* Per-primitive PS inputs: the HW needs these to be last. */
+    num_per_primitive_params += util_bitcount(ps->info.ps.input_per_primitive_mask);
+-   input_mask_to_ps_inputs(outinfo, ps, ps->info.ps.input_per_primitive_mask, ps_input_cntl, &ps_offset, per_prim);
++   input_mask_to_ps_inputs(outinfo, ps, ps->info.ps.input_per_primitive_mask, ps_input_cntl, &ps_offset, per_prim,
++                           pdev->info.gfx_level >= GFX10_3);
+ 
+    /* Only GFX10.3+ support per-primitive params */
+    assert(pdev->info.gfx_level >= GFX10_3 || num_per_primitive_params == 0);
+@@ -4174,6 +4177,10 @@ radv_emit_vgt_shader_config_gfx6(struct radv_cmd_buffer *cmd_buffer, const struc
+    } else if (key->mesh) {
+       assert(!key->ngg_passthrough);
+       unsigned gs_fast_launch = pdev->info.gfx_level >= GFX11 ? 2 : 1;
++      /* larp: GS fast launch hangs mesh shaders on GFX10 (RDNA1): off there (RADV_LARP_MESH_FAST_LAUNCH=1 for the
++       * experiment). The mesh shader reads its workgroup index from the primitive id VGPR: radv_shader_args.c. */
++      if (pdev->info.gfx_level == GFX10)
++         gs_fast_launch = debug_get_num_option("RADV_LARP_MESH_FAST_LAUNCH", 0);
+       stages |=
+          S_028B54_GS_EN(1) | S_028B54_GS_FAST_LAUNCH(gs_fast_launch) | S_028B54_NGG_WAVE_ID_EN(key->ngg_wave_id_en);
+    } else if (key->ngg) {
+@@ -11865,6 +11872,34 @@ radv_cs_emit_indirect_mesh_draw_packet(struct radv_cmd_buffer *cmd_buffer, uint3
+ 
+    uint32_t mode1_enable = pdev->info.gfx_level < GFX11;
+ 
++   if (pdev->info.gfx_level < GFX10_3) {
++      /* larp, GFX10: no DISPATCH_MESH_INDIRECT_MULTI. Each {x, y, z} record is drawn by DRAW_INDIRECT_MULTI as
++       * vertex count x (the groups, one auto index each: the workgroup index), instance count y, start vertex z.
++       * The start vertex goes to the grid size's z and grid y is set to 1, so a 1D dispatch (y = z = 1) takes
++       * the shader's 1D workgroup id (nir_lower_compute_system_values shortcut_1d_workgroup_id); y or z above 1
++       * is not supported. Records are read 16 bytes wide: the last one's fourth dword is read past its 12. */
++      assert(base_reg && xyz_dim_enable);
++      const uint32_t grid_z_reg = (base_reg + 8 - SI_SH_REG_OFFSET) >> 2;
++
++      radeon_begin(cs);
++      radeon_set_sh_reg(base_reg + 4, 1);
++      radeon_emit(PKT3(PKT3_DRAW_INDIRECT_MULTI, 8, predicating));
++      radeon_emit(0);
++      radeon_emit(grid_z_reg);
++      radeon_emit(0);
++      radeon_emit(draw_id_reg | S_2C4_DRAW_INDEX_ENABLE(draw_id_enable) | S_2C4_COUNT_INDIRECT_ENABLE(!!count_va) |
++                  S_2C4_THREAD_TRACE_MARKER_ENABLE(sqtt_en));
++      radeon_emit(draw_count);
++      radeon_emit(count_va);
++      radeon_emit(count_va >> 32);
++      radeon_emit(stride);
++      radeon_emit(V_0287F0_DI_SRC_SEL_AUTO_INDEX);
++      radeon_end();
++
++      cmd_buffer->state.uses_draw_indirect = true;
++      return;
++   }
++
+    radeon_begin(cs);
+    radeon_emit(PKT3(PKT3_DISPATCH_MESH_INDIRECT_MULTI, 7, predicating) | PKT3_RESET_FILTER_CAM_S(1));
+    radeon_emit(0); /* data_offset */
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 56d2e23..424fa2a 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -75,6 +75,22 @@ radv_taskmesh_enabled(const struct radv_physical_device *pdev)
+           !pdev->info.has_taskmesh_indirect0_bug;
+ }
+ 
++/* larp: mesh shaders without task shaders on GFX10 (RDNA1) too. Mesh runs on NGG with GS fast launch, which
++ * GFX10 has; the GFX10.3-only parts are per-primitive attributes (SPI_PS_INPUT_CNTL.PRIM_ATTR: not supported here;
++ * larp's title writes none) and the indirect mesh packet (GFX10 draws it through
++ * DRAW_INDIRECT_MULTI, 1D dispatches only: radv_cs_emit_indirect_mesh_draw_packet). RADV_LARP_MESH=0 turns it off. */
++static bool
++radv_mesh_enabled(const struct radv_physical_device *pdev)
++{
++   if (radv_taskmesh_enabled(pdev))
++      return true;
++   if (pdev->info.gfx_level != GFX10 || !debug_get_bool_option("RADV_LARP_MESH", true))
++      return false;
++   const struct radv_instance *instance = radv_physical_device_instance(pdev);
++   return !RADV_DEBUG(instance, NO_MESH_SHADER) && pdev->use_ngg && !pdev->use_llvm &&
++          !pdev->info.has_taskmesh_indirect0_bug;
++}
++
+ bool
+ radv_spm_trace_enabled(const struct radv_physical_device *pdev)
+ {
+@@ -719,7 +735,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .KHR_external_semaphore = true,
+       .KHR_external_semaphore_fd = true,
+       .KHR_format_feature_flags2 = true,
+-      .KHR_fragment_shader_barycentric = pdev->info.gfx_level >= GFX10_3,
++      .KHR_fragment_shader_barycentric = pdev->info.gfx_level >= GFX10,
+       .KHR_fragment_shading_rate = pdev->info.gfx_level >= GFX10_3,
+       .KHR_get_memory_requirements2 = true,
+       .KHR_global_priority = true,
+@@ -889,7 +905,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_map_memory_placed = true,
+       .EXT_memory_budget = true,
+       .EXT_memory_priority = true,
+-      .EXT_mesh_shader = radv_taskmesh_enabled(pdev),
++      .EXT_mesh_shader = radv_mesh_enabled(pdev),
+       .EXT_multi_draw = true,
+       .EXT_multisampled_render_to_single_sampled = radv_msrtss_enabled(pdev),
+       .EXT_mutable_descriptor_type = true, /* Trivial promotion from VALVE. */
+@@ -992,6 +1008,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+ {
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+    bool taskmesh_en = radv_taskmesh_enabled(pdev);
++   bool mesh_en = radv_mesh_enabled(pdev);
+    bool has_perf_query = radv_perf_query_supported(pdev);
+    bool has_shader_image_float_minmax = pdev->info.gfx_level <= GFX7 || pdev->info.gfx_level == GFX10 ||
+                                         pdev->info.gfx_level == GFX10_3 || pdev->info.gfx_level >= GFX12;
+@@ -1347,9 +1364,9 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+       .minLod = true,
+ 
+       /* VK_EXT_mesh_shader */
+-      .meshShader = taskmesh_en,
++      .meshShader = mesh_en,
+       .taskShader = taskmesh_en,
+-      .multiviewMeshShader = taskmesh_en,
++      .multiviewMeshShader = mesh_en,
+       .primitiveFragmentShadingRateMeshShader = taskmesh_en,
+       .meshShaderQueries = false,
+ 
+@@ -1792,7 +1809,8 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+    const bool enable_sparse = radv_sparse_enabled(pdev);
+ 
+    VkShaderStageFlags taskmesh_stages =
+-      radv_taskmesh_enabled(pdev) ? VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT : 0;
++      (radv_mesh_enabled(pdev) ? VK_SHADER_STAGE_MESH_BIT_EXT : 0) |
++      (radv_taskmesh_enabled(pdev) ? VK_SHADER_STAGE_TASK_BIT_EXT : 0);
+    VkShaderStageFlags rt_stages = radv_enable_rt(pdev) ? RADV_RT_STAGE_BITS : 0;
+ 
+    bool accel_dot = pdev->info.compiler_info.has_accelerated_dot_product;
+@@ -2829,7 +2847,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ 
+    pdev->emulate_ngg_gs_query_pipeline_stat = pdev->use_ngg && pdev->info.gfx_level < GFX11;
+ 
+-   pdev->emulate_mesh_shader_queries = pdev->info.gfx_level == GFX10_3;
++   pdev->emulate_mesh_shader_queries = pdev->info.gfx_level == GFX10_3 || pdev->info.gfx_level == GFX10;
+ 
+    /* PKT3_LOAD_SH_REG_INDEX is supported on GFX8+, but it hangs with compute queues until GFX10.3. */
+    pdev->load_grid_size_from_user_sgpr = pdev->info.gfx_level >= GFX10_3;
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index ecb61e0..f58e14a 100644
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -2550,7 +2550,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
+ 
+    if (stages[MESA_SHADER_FRAGMENT].nir) {
+       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_fs_barycentric, gfx_state,
+-               num_raster_vertices_per_prim);
++               num_raster_vertices_per_prim, compiler_info->ac->gfx_level);
+ 
+       /* frag_depth = gl_FragCoord.z broadcasts to all samples of the fragment shader invocation,
+        * so only optimize it away if we know there is only one sample per invocation.
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index a47775a..087d1d2 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1654,6 +1654,18 @@ radv_should_use_wgp_mode(enum amd_gfx_level gfx_level, mesa_shader_stage stage,
+    if (stage == MESA_SHADER_FRAGMENT)
+       return false;
+ 
++   /* Victory (local workaround, not a RADV fix): compute in CU mode, a workgroup's waves on one CU. A translated
++    * console shader whose lanes depend on the console's in-wave order across a group barrier (a race in the
++    * translation) then runs in the order the console and AMDVLK give; in WGP mode it does not. RADV's barriers are
++    * correct (standalone tests with storage and texel buffers find no stale reads either way).
++    * RADV_VICTORY_CU_MODE=1: shaders with a workgroup-scope acquire over storage memory; =2: every compute shader. */
++   if (stage == MESA_SHADER_COMPUTE) {
++      const char *cu = os_get_option("RADV_VICTORY_CU_MODE");
++      int mode = cu ? atoi(cu) : 0;
++      if (mode >= 2 || (mode == 1 && info->cs.syncs_storage_in_workgroup))
++         return false;
++   }
++
+    /* VS+TCS programs might have an unknown LDS size if the input patch size is dynamic. */
+    bool uses_lds =
+       radv_calculate_lds_size(info, gfx_level) > 0 || (stage == MESA_SHADER_TESS_CTRL && !info->num_tess_patches);
+diff --git a/src/amd/vulkan/radv_shader_args.c b/src/amd/vulkan/radv_shader_args.c
+index 804178f..f18737d 100644
+--- a/src/amd/vulkan/radv_shader_args.c
++++ b/src/amd/vulkan/radv_shader_args.c
+@@ -875,6 +875,11 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
+             declare_tes_input_vgprs(state);
+          } else if (previous_stage == MESA_SHADER_MESH) {
+             declare_ms_input_vgprs(compiler_info, state);
++            /* larp, GFX10 (RDNA1): GS fast launch hangs there, so mesh runs without it, and no ES stage gives the
++             * vertex id VGPR. Each workgroup is one input point of the auto-index draw: its primitive id is the
++             * workgroup index. (With fast launch every VGPR holds the index, so this reads it in both modes.) */
++            if (compiler_info->ac->gfx_level == GFX10)
++               state->args->ac.vertex_id = state->args->ac.gs_prim_id;
+          }
+       } else {
+          declare_global_input_sgprs(state, gfx_level, info, user_sgpr_info);
+diff --git a/src/amd/vulkan/radv_shader_info.c b/src/amd/vulkan/radv_shader_info.c
+index ea5a415..cd0d086 100644
+--- a/src/amd/vulkan/radv_shader_info.c
++++ b/src/amd/vulkan/radv_shader_info.c
+@@ -226,6 +226,12 @@ gather_intrinsic_info(const nir_shader *nir, const nir_intrinsic_instr *instr, s
+                       bool consider_force_vrs)
+ {
+    switch (instr->intrinsic) {
++   case nir_intrinsic_barrier:
++      if (nir_intrinsic_memory_scope(instr) >= SCOPE_WORKGROUP &&
++          (nir_intrinsic_memory_modes(instr) & (nir_var_mem_ssbo | nir_var_image | nir_var_mem_global)) &&
++          (nir_intrinsic_memory_semantics(instr) & NIR_MEMORY_ACQUIRE))
++         info->cs.syncs_storage_in_workgroup = true;
++      break;
+    case nir_intrinsic_load_barycentric_sample:
+    case nir_intrinsic_load_barycentric_pixel:
+    case nir_intrinsic_load_barycentric_centroid:
+diff --git a/src/amd/vulkan/radv_shader_info.h b/src/amd/vulkan/radv_shader_info.h
+index 33f1a9b..1154b2b 100644
+--- a/src/amd/vulkan/radv_shader_info.h
++++ b/src/amd/vulkan/radv_shader_info.h
+@@ -231,6 +231,7 @@ struct radv_shader_info {
+ 
+       bool uses_full_subgroups : 1;
+       bool linear_taskmesh_dispatch : 1;
++      bool syncs_storage_in_workgroup : 1; /* Victory workaround: a workgroup-scope acquire over SSBO/image/global memory */
+       bool has_query : 1; /* Task shader only */
+ 
+       uint32_t derivative_group : 2;
