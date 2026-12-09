@@ -592,28 +592,47 @@ class Watch:
                 self.shot(f"c{at:02d}")
         self.replay_shots = done
 
-    def replay_finish(self):
-        """After a replay with Tracy: the capture's end, and its exports for tools/bench/framereport.py.
-        With an RGP trace: the .rgp RADV wrote, moved to work/profiles."""
-        if self.p.get("rgp_at") is not None:
-            made = sorted((p for p in Path("/tmp").glob("*.rgp") if p.stat().st_mtime >= self.t0), key=lambda p: p.stat().st_mtime)
-            for i, p in enumerate(made):
-                out = WORK / "profiles" / f"rgp-run{self.run}{'-' + str(i) if i else ''}.rgp"
-                shutil.move(str(p), out)
-                self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "rgp", str(out), time.time()))
-                self.mark("rgp", f"{out.name} ({out.stat().st_size >> 20} MB)")
-            if not made:
-                self.mark("rgp", "no .rgp written")
-        proc = getattr(self, "tracy_proc", None)
-        if not proc:
+    def route_profile_step(self):
+        """A spots route with `tracy`: a Tracy capture of each spot from its hold's start, for `spot_secs` (its
+        hold and walk), to tracy-run<N>-<spot>.tracy. With `rgp_at`: one RGP trace of each spot, `rgp_at`
+        seconds into its hold (named after the spot at the end, `replay_finish`)."""
+        if self.kind != "route" or not self.state:
             return
-        try:
-            proc.wait(120)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        out = self.tracy_out
+        r = self.state.get("route") or {}
+        spot, stage = r.get("spot"), r.get("stage")
+        if spot is None or stage != "hold":
+            return
+        name = f"{r.get('laps', 0)}-{spot}" if r.get("laps") else str(spot)
+        captures = getattr(self, "route_tracy", [])
+        if self.p.get("tracy") and name not in [n for n, _, _ in captures]:
+            proc = getattr(self, "tracy_proc", None)
+            if proc and proc.poll() is None:  # the last spot's capture still running: Tracy takes one at a time
+                proc.terminate()
+                try:
+                    proc.wait(30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            out = WORK / "profiles" / f"tracy-run{self.run}-{name}.tracy"
+            out.parent.mkdir(exist_ok=True)
+            secs = int(self.p.get("spot_secs", 52))
+            self.tracy_proc = subprocess.Popen(
+                [str(TRACY_BUILD / "capture/tracy-capture"), "-a", "127.0.0.1", "-o", str(out), "-f", "-s", str(secs)],
+                stdout=open(out.with_suffix(".capture.log"), "w"), stderr=subprocess.STDOUT)
+            captures.append((name, out, self.tracy_proc))
+            self.route_tracy = captures
+            self.mark("tracy", f"{name}: capture {secs} s to {out.name}")
+        traced = getattr(self, "rgp_spots", [])
+        if self.p.get("rgp_at") is not None and name not in traced and r.get("for", 0) >= float(self.p["rgp_at"]):
+            Path(self.rgp_trigger).touch()
+            traced.append(name)
+            self.rgp_spots = traced
+            self.mark("rgp", f"{name}: trace triggered {self.p['rgp_at']} s into the hold")
+            self.shot(f"{spot}-rgp")
+
+    def export_tracy(self, out):
+        """A capture's exports (events, GPU zones, self times) and its frame report."""
         if not out.exists():
-            self.mark("tracy", "no capture written")
+            self.mark("tracy", f"no capture written ({out.name})")
             return
         exe = str(TRACY_BUILD / "csvexport/tracy-csvexport")
         for suffix, flags in ((".events.csv", ["-u", "-p"]), (".gpu.csv", ["-g"]), (".self.csv", ["-e"])):
@@ -628,10 +647,42 @@ class Watch:
         self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "report", str(base.with_suffix(".report.txt")), time.time()))
         self.mark("tracy", f"exported {out.name}; report {base.with_suffix('.report.txt').name}")
 
+    def replay_finish(self):
+        """After a replay with Tracy: the capture's end, and its exports for tools/bench/framereport.py.
+        With an RGP trace: the .rgp RADV wrote, moved to work/profiles."""
+        if self.p.get("rgp_at") is not None:
+            made = sorted((p for p in Path("/tmp").glob("*.rgp") if p.stat().st_mtime >= self.t0), key=lambda p: p.stat().st_mtime)
+            spots = getattr(self, "rgp_spots", [])
+            for i, p in enumerate(made):
+                tag = f"-{spots[i]}" if i < len(spots) else f"-{i}" if i else ""
+                out = WORK / "profiles" / f"rgp-run{self.run}{tag}.rgp"
+                shutil.move(str(p), out)
+                self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "rgp", str(out), time.time()))
+                self.mark("rgp", f"{out.name} ({out.stat().st_size >> 20} MB)")
+            if not made:
+                self.mark("rgp", "no .rgp written")
+        for _, out, proc in getattr(self, "route_tracy", []):  # a spots route: a capture a spot
+            try:
+                proc.wait(120)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            self.export_tracy(out)
+        if self.kind == "route":
+            return
+        proc = getattr(self, "tracy_proc", None)
+        if not proc:
+            return
+        try:
+            proc.wait(120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        self.export_tracy(self.tracy_out)
+
     def drive(self):
         """Input the run's kind asks for, decided from the beacon's state only."""
         self.control_step()
         self.replay_step()
+        self.route_profile_step()
         if self.p.get("drive") != "enter_game" or not self.state:
             return
         b = self.state
