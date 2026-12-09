@@ -632,6 +632,52 @@ class Watch:
             self.mark("rgp", f"{name}: trace triggered {self.p['rgp_at']} s into the hold")
             self.shot(f"{spot}-rgp")
 
+    def track_check(self):
+        """A route run's track (route.rs `track`) against its spots (trackcheck.py): the spots whose hold left
+        its place (the story pulling the player back to the prison, a fall), as "underpass from 26.6 s of
+        its hold"; their numbers are of somewhere else. The report goes beside the track."""
+        track = getattr(self, "cap", None) and self.cap / "track.csv"
+        spots = (self.p.get("env") or {}).get("LARP_ROUTE_SPOTS")
+        if not track or not track.exists() or not spots:
+            return ""
+        spots = Path(spots.replace("Z:", "").replace("\\", "/"))
+        r = subprocess.run([sys.executable, str(Path(__file__).with_name("trackcheck.py")), str(track), str(spots)],
+                           capture_output=True, text=True)
+        (self.cap / "trackcheck.txt").write_text(r.stdout + r.stderr)
+        self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "trackcheck", str(self.cap / "trackcheck.txt"), time.time()))
+        off = []
+        for line in r.stdout.splitlines():
+            if "HOLD OFF ITS SPOT" in line:
+                f = line.split()
+                # "  292.2-  331.8 s  spot_hold    underpass  from spot: ..."
+                start, spot = float(f[0].rstrip("-")), f[4]
+                # the first line of that hold away from the spot (over 15 m)
+                left = next((float(x[0]) for x in self.track_rows(track) if x[2] == "spot_hold" and x[3] == spot
+                             and x[7] > 15), start)
+                off.append(f"{spot} from {left - start:.1f} s of its hold")
+        if off:
+            self.c.execute("INSERT INTO notes VALUES(?,?,?)", (self.run, time.time() - self.t0,
+                           "OFF SPOT (see trackcheck.txt): " + ", ".join(off) + "; those spots' numbers are not of the spot"))
+        return ", ".join(off)
+
+    @staticmethod
+    def track_rows(track):
+        """(secs, frame, phase, spot, x, y, z, metres from the spot named by the row) for each line."""
+        import csv as _csv
+        import math as _math
+        spots = {}
+        rows = list(_csv.DictReader(open(track)))
+        for r in rows:
+            if r["phase"] == "spot_ground" and r["spot"] not in spots:
+                spots[r["spot"]] = (float(r["x"]), float(r["y"]))
+        for r in rows:
+            try:
+                x, y = float(r["x"]), float(r["y"])
+            except ValueError:
+                continue
+            d = _math.dist(spots[r["spot"]], (x, y)) if r["spot"] in spots else 0.0
+            yield (r["secs"], r["frame"], r["phase"], r["spot"], x, y, float(r["z"]), d)
+
     def export_tracy(self, out):
         """A capture's exports (events, GPU zones, self times) and its frame report."""
         if not out.exists():
@@ -832,6 +878,9 @@ class Watch:
                 p["x_retry"] = 1
                 self.c.execute("INSERT INTO jobs(kind,params,status,created) VALUES(?,?,?,?)",
                                (self.job["kind"], json.dumps(p), "queued", time.time()))
+        off = self.track_check()
+        if off:
+            reason = f"{reason}; OFF SPOT: {off}"
         self.c.execute("UPDATE runs SET ended=?,status=?,end_reason=?,exit_code=? WHERE id=?",
                        (time.time(), status, reason, code, self.run))
         self.mark("ended", f"{status}: {reason}, exit {code}")
