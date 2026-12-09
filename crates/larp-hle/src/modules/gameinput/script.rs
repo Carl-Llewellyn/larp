@@ -12,6 +12,13 @@
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
 //!         | c<seconds> since the control anchor ([`anchor`]: the game's
 //!         control gate opening, apps/larp `route.rs`; never without a route)
+//!         | cf<frames> frames begun since the control anchor: a replay
+//!         locked to the game's frames, not the clock (a recording notes
+//!         each line's as a `# cf<frames>` comment); under
+//!         `LARP_FIXED_CLOCK` the title's main-loop iterations instead
+//!         (`super::super::clock`), the step made on its main thread at
+//!         the iteration's start, and a `press` or `keypress` from it held
+//!         for whole iterations of virtual time
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -39,6 +46,8 @@
 
 use std::fmt;
 use std::time::{Duration, Instant};
+
+use crate::modules::clock;
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -70,6 +79,8 @@ enum When {
     Frame(u64),
     /// After the control anchor.
     Anchor(Duration),
+    /// Frames begun after the control anchor.
+    AnchorFrame(u64),
 }
 
 /// The control anchor: when the game's control gate first opened (the
@@ -77,12 +88,32 @@ enum When {
 /// recording ([`super::record`]) and its replay time their steps from it, so
 /// both line up whatever loading and cutscenes took.
 static ANCHOR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// The frames begun ([`larp_gpu::frame::current`]) when the anchor was set.
+static ANCHOR_FRAME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 /// Sets the control anchor to now, the first time only.
 pub(super) fn set_anchor() {
     if ANCHOR.set(Instant::now()).is_ok() {
-        tracing::info!(frame = larp_gpu::frame::current(), "input: the control anchor is set (c0)");
+        let frame = frames();
+        let _ = ANCHOR_FRAME.set(frame);
+        let fixed = clock::fixed();
+        if fixed && !clock::started() {
+            tracing::warn!("input: the control anchor is set before the fixed clock started; `cf` counts from its start");
+        }
+        tracing::info!(frame, main_loop = fixed, "input: the control anchor is set (c0)");
     }
+}
+
+/// What `cf<frames>` counts: frames begun ([`larp_gpu::frame::current`]), or
+/// under `LARP_FIXED_CLOCK` the title's main-loop iterations.
+fn frames() -> u64 {
+    if clock::fixed() { clock::loops() } else { larp_gpu::frame::current() }
+}
+
+/// Frames begun since the control anchor, once set; main-loop iterations
+/// under `LARP_FIXED_CLOCK`.
+pub(super) fn anchor_frames() -> Option<u64> {
+    ANCHOR_FRAME.get().map(|f0| frames().saturating_sub(*f0))
 }
 
 /// The control anchor, once set.
@@ -176,7 +207,12 @@ fn seconds(word: &str, number: &str) -> Result<Duration, String> {
 }
 
 fn when(word: &str) -> Result<When, String> {
-    if let Some(after) = word.strip_prefix('c') {
+    if let Some(frames) = word.strip_prefix("cf") {
+        frames
+            .parse()
+            .map(When::AnchorFrame)
+            .map_err(|_| format!("bad frame `{word}`"))
+    } else if let Some(after) = word.strip_prefix('c') {
         seconds(word, after).map(When::Anchor)
     } else if let Some(frame) = word.strip_prefix('f') {
         frame
@@ -192,7 +228,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>` or `c<seconds>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>`, `c<seconds>` or `cf<frames>`)"))
     }
 }
 
@@ -302,6 +338,35 @@ mod parse_tests {
         assert_eq!(steps[1].when, When::Anchor(Duration::ZERO));
         assert!(parse("c-1 down X\n").is_err());
     }
+
+    #[test]
+    fn anchor_frames_read() {
+        let steps = parse("cf12 mouse 3 -4 # c0.512\ncf0 key up 87\n").expect("the script is read");
+        assert_eq!(steps[0].when, When::AnchorFrame(12));
+        assert_eq!(steps[0].what, What::Mouse(3, -4));
+        assert_eq!(steps[1].when, When::AnchorFrame(0));
+        assert!(parse("cfx up X\n").is_err());
+    }
+}
+
+/// When a press is let go: at a moment, or under `LARP_FIXED_CLOCK` (a
+/// `cf` step's) at a main-loop iteration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Due {
+    At(Instant),
+    Loop(u64),
+}
+
+impl Due {
+    /// Due on the poll thread at `now`.
+    fn at(self, now: Instant) -> bool {
+        matches!(self, Due::At(at) if at <= now)
+    }
+
+    /// Due at main-loop iteration `n`.
+    fn at_loop(self, n: u64) -> bool {
+        matches!(self, Due::Loop(at) if at <= n)
+    }
 }
 
 /// The host's input with the script's pad on host slot 0.
@@ -312,7 +377,7 @@ struct Scripted {
     pending: Vec<Step>,
     buttons: u32,
     /// A press's release: when, and the button.
-    releases: Vec<(Instant, u32)>,
+    releases: Vec<(Due, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
     /// `LARP_INPUT_CONTROL`: a file another process appends steps to
@@ -322,9 +387,12 @@ struct Scripted {
     /// Keys the script holds, on top of the host's.
     keys: Vec<KeyState>,
     /// A keypress's release: when, and the virtual key.
-    key_releases: Vec<(Instant, u8)>,
+    key_releases: Vec<(Due, u8)>,
     /// Whether pad slot 0 is the script's (a pad step was seen).
     uses_pad: bool,
+    /// `LARP_FIXED_CLOCK`: `cf` steps, and their releases, happen at the
+    /// main loop's boundaries ([`Scripted::main_loop`]), not in the poll.
+    loop_locked: bool,
 }
 
 impl Scripted {
@@ -342,6 +410,7 @@ impl Scripted {
             keys: Vec::new(),
             key_releases: Vec::new(),
             uses_pad,
+            loop_locked: clock::fixed(),
         }
     }
 
@@ -398,32 +467,19 @@ impl Scripted {
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
         let now = Instant::now();
-        let buttons = &mut self.buttons;
-        self.releases.retain(|&(at, bit)| {
-            let due = at <= now;
-            if due {
-                *buttons &= !bit;
-            }
-            !due
-        });
-        let keys = &mut self.keys;
-        self.key_releases.retain(|&(at, vk)| {
-            let due = at <= now;
-            if due {
-                keys.retain(|k| k.virtual_key != vk);
-            }
-            !due
-        });
+        self.release(|due| due.at(now));
         self.read_control();
         if self.pending.is_empty() {
             return;
         }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        let loop_locked = self.loop_locked;
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
             When::Anchor(at) => anchor().is_some_and(|a| now.saturating_duration_since(a) >= at),
+            When::AnchorFrame(at) => !loop_locked && anchor_frames().is_some_and(|f| f >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -434,35 +490,86 @@ impl Scripted {
                 elapsed.as_secs_f64(),
                 step.what
             );
-            // A button's latest step decides when it goes up: a release an
-            // earlier press left pending is dropped.
-            match step.what {
-                What::Press(bit, held) => {
-                    self.buttons |= bit;
-                    self.releases.retain(|&(_, b)| b != bit);
-                    self.releases.push((now + held, bit));
-                }
-                What::Down(bit) => {
-                    self.buttons |= bit;
-                    self.releases.retain(|&(_, b)| b != bit);
-                }
-                What::Up(bit) => {
-                    self.buttons &= !bit;
-                    self.releases.retain(|&(_, b)| b != bit);
-                }
-                What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
-                What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
-                What::KeyDown(key) => self.key_down(key),
-                What::KeyUp(vk) => self.key_up(vk),
-                What::KeyPress(vk, held) => {
-                    self.key_down(KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false });
-                    self.key_releases.push((now + held, vk));
-                }
-                What::Mouse(dx, dy) => mouse::inject_motion(dx, dy),
-                What::Wheel(d) => mouse::inject_wheel(d),
-                What::MouseButtons(m) => mouse::inject_buttons(m),
-                What::Capture(on) => mouse::inject_capture(on),
+            self.apply(step.what, |held| Due::At(now + held));
+        }
+    }
+
+    /// Lets go of the presses and keypresses `due` says are due; whether any.
+    fn release(&mut self, due: impl Fn(Due) -> bool) -> bool {
+        let mut any = false;
+        let buttons = &mut self.buttons;
+        self.releases.retain(|&(at, bit)| {
+            let due = due(at);
+            if due {
+                *buttons &= !bit;
+                any = true;
             }
+            !due
+        });
+        let keys = &mut self.keys;
+        self.key_releases.retain(|&(at, vk)| {
+            let due = due(at);
+            if due {
+                keys.retain(|k| k.virtual_key != vk);
+                any = true;
+            }
+            !due
+        });
+        any
+    }
+
+    /// Main-loop iteration `n` under `LARP_FIXED_CLOCK`, `since_anchor` of
+    /// them after the control anchor: releases due at it first, then the
+    /// `cf` steps due, a press held for `hold` iterations. Whether anything
+    /// happened.
+    fn run_loop(&mut self, n: u64, since_anchor: Option<u64>, hold: impl Fn(Duration) -> u64) -> bool {
+        let mut changed = self.release(|due| due.at_loop(n));
+        let Some(since) = since_anchor else { return changed };
+        let due = |s: &Step| matches!(s.when, When::AnchorFrame(at) if since >= at);
+        if !self.pending.iter().any(due) {
+            return changed;
+        }
+        let (due, left): (Vec<Step>, Vec<Step>) =
+            std::mem::take(&mut self.pending).into_iter().partition(due);
+        self.pending = left;
+        for step in due {
+            tracing::debug!("input script: main loop {n} (cf{since}): {}", step.what);
+            self.apply(step.what, |held| Due::Loop(n + hold(held)));
+            changed = true;
+        }
+        changed
+    }
+
+    /// Makes a step; `release` gives when a press held so long is let go.
+    fn apply(&mut self, what: What, release: impl Fn(Duration) -> Due) {
+        // A button's latest step decides when it goes up: a release an
+        // earlier press left pending is dropped.
+        match what {
+            What::Press(bit, held) => {
+                self.buttons |= bit;
+                self.releases.retain(|&(_, b)| b != bit);
+                self.releases.push((release(held), bit));
+            }
+            What::Down(bit) => {
+                self.buttons |= bit;
+                self.releases.retain(|&(_, b)| b != bit);
+            }
+            What::Up(bit) => {
+                self.buttons &= !bit;
+                self.releases.retain(|&(_, b)| b != bit);
+            }
+            What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
+            What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+            What::KeyDown(key) => self.key_down(key),
+            What::KeyUp(vk) => self.key_up(vk),
+            What::KeyPress(vk, held) => {
+                self.key_down(KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false });
+                self.key_releases.push((release(held), vk));
+            }
+            What::Mouse(dx, dy) => mouse::inject_motion(dx, dy),
+            What::Wheel(d) => mouse::inject_wheel(d),
+            What::MouseButtons(m) => mouse::inject_buttons(m),
+            What::Capture(on) => mouse::inject_capture(on),
         }
     }
 
@@ -485,6 +592,9 @@ impl Scripted {
 }
 
 impl Source for Scripted {
+    fn main_loop(&mut self, n: u64) -> bool {
+        self.loop_locked && self.run_loop(n, anchor_frames(), clock::loops_for)
+    }
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let host = self.host.pad(slot);
         if slot != 0 {
@@ -643,6 +753,32 @@ mod tests {
             back,
             ["mouse -12 7", "wheel -120", "mbuttons 3", "capture 1", "key down 65 30 97 0", "key up 65", "keypress 13 3000"]
         );
+    }
+
+    #[test]
+    fn frame_locked_steps_happen_at_the_main_loop_and_hold_for_iterations() {
+        let mut s = scripted("cf2 press A 150\ncf2 keypress 13 100\ncf3 key down 87 17 119 0\n0s press B 10000\n");
+        s.loop_locked = true;
+        s.advance();
+        assert_eq!(s.buttons, B, "the poll makes the timed step and leaves `cf` steps to the main loop");
+        let held = |s: &Scripted| s.keys.iter().map(|k| k.virtual_key).collect::<Vec<u8>>();
+        // 50 ms an iteration.
+        let hold = |d: Duration| (d.as_millis() as u64).div_ceil(50);
+        assert!(!s.run_loop(10, None, hold), "nothing before the anchor");
+        assert!(!s.run_loop(11, Some(1), hold));
+        assert!(s.run_loop(12, Some(2), hold));
+        assert_eq!(s.buttons, A | B);
+        assert_eq!(held(&s), [13]);
+        s.advance();
+        assert_eq!((s.buttons, held(&s)), (A | B, vec![13]), "the poll lets go of no iteration's press");
+        assert!(s.run_loop(13, Some(3), hold));
+        assert_eq!(held(&s), [13, 87]);
+        assert!(s.run_loop(14, Some(4), hold), "100 ms: two iterations");
+        assert_eq!((s.buttons, held(&s)), (A | B, vec![87]));
+        assert!(s.run_loop(15, Some(5), hold), "150 ms: three");
+        assert_eq!(s.buttons, B);
+        assert!(!s.run_loop(16, Some(6), hold));
+        assert!(s.pending.is_empty());
     }
 
     #[test]

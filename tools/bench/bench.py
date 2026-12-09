@@ -812,10 +812,13 @@ KINDS = {
 
 
 def replay_length(script):
-    """Seconds from the anchor to a replay script's last `c<seconds>` step."""
+    """Seconds from the anchor to a replay script's last `c<seconds>` step; a `cf<frames>`
+    step counts by the `# c<seconds>` its line notes (tools/bench/framelock.py writes it)."""
     last = 0.0
     for line in Path(script).read_text().splitlines():
         word = line.split("#")[0].split()[:1]
+        if word and word[0].startswith("cf"):
+            word = [w for w in line.split("#", 1)[-1].split() if w.startswith("c") and not w.startswith("cf")][:1]
         if word and word[0].startswith("c"):
             try:
                 last = max(last, float(word[0][1:]))

@@ -126,8 +126,10 @@ impl Recorder {
             lines.push(format!("{t} wheel {wheel}"));
         }
         if !lines.is_empty() {
+            // the frame each line came in, for a replay locked to the game's frames (`cf<frames>`)
+            let frames = super::script::anchor_frames().unwrap_or(0);
             for line in &lines {
-                let _ = writeln!(self.out, "{line}");
+                let _ = writeln!(self.out, "{line} # cf{frames}");
             }
             self.lines += lines.len() as u64;
         }

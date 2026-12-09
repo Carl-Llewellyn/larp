@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -380,6 +380,11 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// The main loop's boundary `n` under `LARP_FIXED_CLOCK` (`super::clock`), on the title's
+    /// main thread: whether the source changed, so that a reading is to be made now.
+    fn main_loop(&mut self, _n: u64) -> bool {
+        false
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -828,6 +833,10 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// Held from reading the source to making the readings, so that the
+    /// poll thread and the main loop's boundary ([`Hub::main_loop`]) do
+    /// not make them out of order.
+    polling: Mutex<()>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     /// The motor levels the title asked for last on each pad and the rumble
@@ -867,6 +876,7 @@ impl Hub {
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
+            polling: Mutex::new(()),
             state: Mutex::new(State {
                 mapped: true,
                 taps: Default::default(),
@@ -890,6 +900,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        let _ = RUNNING.set(hub);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -929,6 +940,34 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        let events = {
+            let _serial = lock(&self.polling);
+            self.read(true)
+        };
+        stats::polled();
+        self.deliver(events);
+    }
+
+    /// The main loop's boundary `n` under `LARP_FIXED_CLOCK`, on the title's
+    /// main thread: the source's steps due at it, and when they change
+    /// anything a reading of them now, so that the title sees them in this
+    /// iteration. Callbacks are left for the poll thread: this runs inside
+    /// the title's counter read.
+    fn main_loop(&self, n: u64) {
+        let _serial = lock(&self.polling);
+        let changed = lock(&self.source).main_loop(n);
+        if !changed {
+            return;
+        }
+        let events = self.read(false);
+        let mut state = self.state();
+        let later = std::mem::replace(&mut state.pending, events);
+        state.pending.extend(later);
+    }
+
+    /// Reads the host and makes readings of it; the events to deliver.
+    /// `counted`: the poll statistics note it (the poll thread's).
+    fn read(&self, counted: bool) -> Vec<Event> {
         let (pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
@@ -944,7 +983,9 @@ impl Hub {
             }
             let typed = Instant::now();
             let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
+            if counted {
+                stats::poll_host(wait, typed.elapsed());
+            }
             (pads, keys)
         };
         #[cfg(feature = "diagnostics")]
@@ -953,9 +994,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
-        stats::polled();
-        self.deliver(events);
+        self.state().poll(&self.devices, pads, keys, blocked)
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -1093,6 +1132,22 @@ fn host() -> Box<dyn Source> {
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(record::wrap(host()))));
+/// The hub, once the title has made it (without making it).
+static RUNNING: OnceLock<&'static Hub> = OnceLock::new();
+
+/// The main loop's boundary `n` under `LARP_FIXED_CLOCK` (`super::clock`), on the title's main
+/// thread: the input script's frame-locked steps happen here, read by the title this iteration.
+pub(crate) fn main_loop(n: u64) {
+    if let Some(hub) = RUNNING.get() {
+        hub.main_loop(n);
+    }
+}
+
+/// Frames begun since the control anchor, once it is set; main-loop iterations under
+/// `LARP_FIXED_CLOCK` (`script::anchor_frames`).
+pub(crate) fn anchor_frames() -> Option<u64> {
+    script::anchor_frames()
+}
 
 /// The control anchor (`LARP_INPUT_RECORD`, `LARP_INPUT_SCRIPT` `c<seconds>`): the game's
 /// control gate has opened. Called by apps/larp's route; the first call counts.

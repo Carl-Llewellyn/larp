@@ -110,8 +110,15 @@ natives! {
 const CONTROL_NEED: u8 = 4 | 8 | 16 | 32;
 /// How long all six must hold before the gate opens.
 const CONTROL_STABLE: Duration = Duration::from_secs(5);
-/// (bits, since when they have all held).
-static CONTROL: Mutex<(u8, Option<Instant>)> = Mutex::new((0, None));
+/// (bits, since when they have all held). Times are [`gate_clock`]'s.
+static CONTROL: Mutex<(u8, Option<Duration>)> = Mutex::new((0, None));
+
+/// The gate's clock: real time, or under `LARP_FIXED_CLOCK` the title's virtual time in whole
+/// main-loop iterations, so that the gate (and with it the control anchor) opens at the same
+/// iteration every run (`larp_hle::modules::clock::elapsed`).
+fn gate_clock() -> Duration {
+    larp_hle::modules::clock::elapsed()
+}
 
 fn control_bits() -> Step<u8> {
     let truth = |n: Native, args: &[u64]| -> Step<bool> { Ok(call(n, args)?[0] & 0xff != 0) };
@@ -133,9 +140,10 @@ fn update_control() -> Step<()> {
     if bits != c.0 {
         tracing::info!(bits = format!("{bits:#08b}"), "bench route: control state");
     }
-    c.1 = if bits & CONTROL_NEED == CONTROL_NEED { c.1.or(Some(Instant::now())) } else { None };
+    let now = gate_clock();
+    c.1 = if bits & CONTROL_NEED == CONTROL_NEED { c.1.or(Some(now)) } else { None };
     c.0 = bits;
-    let open = c.1.is_some_and(|t| t.elapsed() >= CONTROL_STABLE);
+    let open = c.1.is_some_and(|t| now.saturating_sub(t) >= CONTROL_STABLE);
     drop(c);
     if open {
         // The moment a pad recording and its replay count from (the first opening only).
@@ -147,7 +155,7 @@ fn update_control() -> Step<()> {
 /// The player has been controllable (all six) for [`CONTROL_STABLE`].
 fn controllable() -> bool {
     let c = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
-    c.1.is_some_and(|t| t.elapsed() >= CONTROL_STABLE)
+    c.1.is_some_and(|t| gate_clock().saturating_sub(t) >= CONTROL_STABLE)
 }
 
 fn control_json() -> String {
@@ -156,7 +164,7 @@ fn control_json() -> String {
         "{{\"bits\":{},\"ok\":{},\"for\":{:.1}}}",
         c.0,
         c.0 & CONTROL_NEED == CONTROL_NEED,
-        c.1.map_or(0.0, |t| t.elapsed().as_secs_f32())
+        c.1.map_or(0.0, |t| gate_clock().saturating_sub(t).as_secs_f32())
     )
 }
 
