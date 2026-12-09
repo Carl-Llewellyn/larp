@@ -47,7 +47,7 @@ drives a pad) and its on-screen perf overlay.
 
 | jobs | card | what |
 |---|---|---|
-| 298-299, 302-304 | 5700 XT | ours, merged against pre-merge, spots route (A B A B; 299 = run 282 is void, it started with 281's autosave) |
+| 298-299, 302-304 | 5700 XT | ours, merged against pre-merge, spots route (A B A B; 299 = run 282 started from 281's autosave: valid, it held the spots) |
 | 305-306 | 1080 Ti | preloads (every pipeline made) for ours and the pack |
 | 307-312 | 1080 Ti | spots route: ours / pack as shipped, alternated twice; pack with our settings; ours with the pack's |
 | 313-317 | 5700 XT | `timed` (below): Vesper warm-up (40 min), then Vesper and ours alternated twice (25 min each) |
@@ -84,14 +84,14 @@ harness so the two are compared like for like. Vesper's results come from its `V
 
 ### 5700 XT: ours, merged against pre-merge (spots route, fps median of host reports)
 
-| spot | pre-merge 281 | pre-merge 284 | merged 283 | merged 285 |
-|---|---|---|---|---|
-| street | 12.6 | 11.6 | 12.5 | 12.3 |
-| towers | 17.9 | 17.6 | 18.1 | 17.3 |
-| overpass | 11.4 | 11.8 | 11.6 | 11.7 |
-| underpass | 14.9 | 15.2 | 15.2 | 14.8 |
+| spot | pre-merge 281 | pre-merge 284 | merged 282 | merged 283 | merged 285 |
+|---|---|---|---|---|---|
+| street | 12.6 | 11.6 | 12.0 | 12.5 | 12.3 |
+| towers | 17.9 | 17.6 | 17.3 | 18.1 | 17.3 |
+| overpass | 11.4 | 11.8 | 11.7 | 11.6 | 11.7 |
+| underpass | 14.9 | 15.2 | 15.1 | 15.2 | 14.8 |
 
 All holds at the spots' coordinates (track) and on the spots (hold frames, run 285 checked by eye).
 No difference beyond run-to-run spread (up to 1 fps at street between two runs of one build): upstream's 85
-commits neither help nor hurt here. Every run started with no story save and held all four spots (track).
-Run 282 (merged, started with 281's autosave) is left out.
+commits neither help nor hurt here. Every run held all four spots (track). Run 282 started from the prison-start
+autosave (the others with none): it holds the same spots, so it counts.
