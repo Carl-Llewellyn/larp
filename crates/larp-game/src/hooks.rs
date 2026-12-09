@@ -1315,6 +1315,13 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
+/// The title's fence wait and its default comparison helper.
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1349,6 +1356,7 @@ pub struct Hooks {
     /// words, taken as i16, are also a coarse part) and `scale`, four f32.
     /// The position is lane i: `f32(lane i) + i16(word 6 + i % 2) * scale[i]`.
     pub focus: Option<Focus>,
+    pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1450,6 +1458,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             BytePatch { rva: 0x0BD_96B0, old: &[0x45, 0x85, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0], new: &[0x45, 0x31, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0] },
             BytePatch { rva: 0x249_0900, old: &[0x45, 0x85, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0], new: &[0x45, 0x31, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0] },
         ],
+    }),
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
     }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {

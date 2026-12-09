@@ -127,13 +127,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshMode, MeshOutput, unpack_vertex_shader};
 pub use sampler::StaticSampler;
 pub use lower::{
-    EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, host_uses_wave32, set_emulate_barycentrics, set_host_max_wave,
+    EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, host_float_bits, host_nvidia, host_uses_wave32, set_emulate_barycentrics,
+    set_host_max_wave, set_host_nvidia,
 };
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -1043,14 +1044,6 @@ fn corner_index_mask() -> u32 {
     }
 }
 
-/// Whether the host is a discrete NVIDIA GPU ([`set_host_nvidia`]).
-static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Called once the host device is made: whether it is a discrete NVIDIA GPU.
-pub fn set_host_nvidia(on: bool) {
-    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Whether `v_movrels_b32` reads lower as the linear compare-and-select chain instead of the
 /// binary select tree: on NVIDIA hosts, whose compiler under vkd3d-proton faults in
 /// `vkCreateComputePipelines` on some programs' trees (an access violation in winevulkan's
@@ -1063,7 +1056,7 @@ pub fn movrels_chain() -> bool {
         Some("0") => Some(false),
         _ => None,
     });
-    asked.unwrap_or_else(|| HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+    asked.unwrap_or_else(host_nvidia)
 }
 
 /// Whether every console wave64 compute program that would have its two host waves meet or
