@@ -8,7 +8,8 @@ see memory `profiling-know-game-state`.
 
 Read this section, then the "Copy queue" section at the end. Everything between is history, oldest first.
 
-**Setup.** kermode drives makwa over ssh. Repo: makwa `~/git/larp/src`, branch `perf/pad-record`. Bench:
+**Setup.** kermode drives makwa over ssh. Repo: makwa `~/git/larp/src`. Base for all new work: branch `perf/v131-merge` (ours + upstream
+v1.3.1-linux-rc.3, a14bda4f); branch from it. Bench:
 `tools/bench/bench.py enqueue route ...`, results in `~/git/larp/work/bench/bench.db`. Standard route: the
 `spots` route, "option A" (`work/bench/spots-busy30.txt`, `LARP_ROUTE_SETTLE=4`, holds of 30 s on the game's clock),
 `LARP_RT_FALLBACK=1 LARP_MESH_HOIST=1`. Builds are kept per change as `work/bin-<profile>.<name>`
@@ -51,6 +52,14 @@ graphics idle 8-16.
 302-317: `docs/research/fork-comparison.md`, results with `tools/bench/analysis/fork_compare.py`. Every bench run
 now starts from the prison-start autosave, other story saves moved out (bench.py `clear_saves`).
 
+**v1.3.1 merge (2026-12-09, evening):** upstream `v1.3.1-linux-rc.3` merged as a14bda4f on `perf/v131-merge`,
+now the base. Against `release.merge1209`, A B A B (runs 308-311, all four spots held, no translations, every
+pipeline from its blob): street 12.3/13.1 vs 12.3/12.1, towers 17.9/17.4 vs 17.7/16.2, overpass 11.5/11.5 vs
+11.6/11.3, underpass 14.9/14.8 vs 15.4/14.8 fps: a tie. Its main fix (#4650, the fps collapse on cards under
+10 GB) grows with driving, which 30 s holds never reach: untested here. Build to play:
+`tools/linux/build-play.sh`, then `./play.sh --build play` (fat LTO, haswell, no debug info, logging compiled out;
+F10 and Shift+F9 kept).
+
 **Open, in order (the user decides):**
 
 - B. Swap the two cards' slots so the 5700 XT gets the x16 port (user, by hand), then a route run with
@@ -62,6 +71,12 @@ now starts from the prison-start autosave, other story saves moved out (bench.py
   flights`) during most GPU idle; the 0.9-1.8 ms cross-queue wake-up.
 - Mesh emulation, the largest GPU item, is not yet split into expansion and raster.
 - The 1080 Ti has not been measured on this route.
+- A long recorded drive, v1.3.1 against merge1209, for the under-10 GB residency fix (#4650).
+- Two-card frame generation: one card renders, the other (monitor plugged into it) generates the in-between frames,
+  as Lossless Scaling does on Windows. On makwa: the 5700 XT renders, the 1080 Ti generates (or the reverse once
+  the 1080 Ti is reliable). Bandwidth is not the limit (a 1080p frame is about 8 MB: 0.5-1 GB/s at 60-120 fps
+  against about 6.4 GB/s on the x8 port). To find out first: whether lsfg-vk (Linux) can run its frame generation
+  on a second card, and AMD rendering with an NVIDIA display under Wine; else the Windows VM.
 
 **Measurement traps found the hard way:**
 
