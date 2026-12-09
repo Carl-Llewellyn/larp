@@ -4,7 +4,82 @@ Order agreed with the user: lighting first (so we optimise the frame we keep), t
 item below. Every number must come from a state-gated measurement (in world, compile queue empty, fixed spot);
 see memory `profiling-know-game-state`.
 
-## Where the frame goes (last runs, not yet state-gated)
+## Start here (state at the end of 2026-12-09)
+
+Read this section, then the "Copy queue" section at the end. Everything between is history, oldest first.
+
+**Setup.** kermode drives makwa over ssh. Repo: makwa `~/git/larp/src`, branch `perf/pad-record`. Bench:
+`tools/bench/bench.py enqueue route ...`, results in `~/git/larp/work/bench/bench.db`. Standard route: the
+`spots` route, "option A" (`work/bench/spots-busy30.txt`, `LARP_ROUTE_SETTLE=4`, holds of 30 s on the game's clock),
+`LARP_RT_FALLBACK=1 LARP_MESH_HOIST=1`. Builds are kept per change as `work/bin-<profile>.<name>`
+(`bin-tracy.clock`, `bin-diag.copybatches`, ...). Never build or run CPU-heavy work on makwa while a bench job
+is queued or running (run 263 was spoiled by one). The analysis scripts are in `tools/bench/analysis/` (README
+there); a route run's per-spot numbers come from `holdslice.sh <run>` and then those scripts.
+
+**The frame now (RX 5700 XT, run 271, `bin-tracy.clock`, Tracy):**
+
+| spot | frame ms (median) | GPU busy | busy share |
+|---|---|---|---|
+| street | 92.0 | 79.9 | 84% |
+| towers | 65.1 | 54.7 | 81% |
+| overpass | 97.3 | 82.2 | 82% |
+| underpass | 76.8 | 68.0 | 77% |
+
+By kind (run 271, card times, clean windows, ms a frame): mesh emulation 16-37, draws 20-34, compute 13-14,
+graphics idle 8-16.
+
+**What is established (with the run that shows it):**
+
+1. The graphics queue stalls 5.9-8.5 ms a frame while copies it waits for run on the copy queue (runs 276-277,
+   GPU timestamps on both queues, one counter). A further 0.9-1.8 ms passes between the copies ending and graphics
+   starting (cross-queue wake-up).
+2. The copy queue's card time is PCIe bandwidth: 157 us per MB, R2 0.84 over 12,968 batches (run 278). Forcing
+   the link to 2.5 GT/s raised it to 681 us/MB, R2 0.98 (run 279): 4.3x against 3.9x less bandwidth. Copy count,
+   barriers and jumps explain about 15%.
+3. Why the bus is slow: the i7-5820K offers PCIe 3.0 only, and the 5700 XT is on its x8 root port (`00:02.0`);
+   the 1080 Ti is on the x16 port (`00:03.0`). About 6.4 GB/s.
+4. The bytes a frame: fed graphics heap 28-35 MB (cache write-backs about 21 MB in 6-13k small ranges, transient
+   releases about 12 MB), buffer objects 16-17 MB (about 280 KB each), taken buffers about 8 MB.
+5. Ruled out, with data: joining copies across gaps (gap bytes are not final: unsafe); fewer copies or dispatches
+   (at most about 1 ms, per the fit); writing the heap feed straight into card memory over the BAR (the same bytes
+   cross the same bus, and it costs the title's threads 3.2-4.3 ms more CPU, run 275); "the copy queue runs on
+   SDMA" (it does not: RADV exposes no transfer queue, so vkd3d-proton puts the copy queue on async compute, and
+   RADV makes each copy a compute dispatch).
+
+**Open, in order (the user decides):**
+
+- B. Swap the two cards' slots so the 5700 XT gets the x16 port (user, by hand), then a route run with
+  `bin-diag.copybatches` + `LARP_COPY_STAMPS=1 LARP_COPY_BATCHES=...`. Expected (not measured): about half the
+  copy time.
+- C. Measure how many of the 53-61 MB a frame are unchanged since last sent, per kind, and what checking costs
+  (diagnostics only). Only then decide whether skipping unchanged bytes is worth building.
+- The remaining graphics idle: in Tracy (run 271) the submitter waits at its in-flight limit (`wait: the line of
+  flights`) during most GPU idle; the 0.9-1.8 ms cross-queue wake-up.
+- Mesh emulation, the largest GPU item, is not yet split into expansion and raster.
+- The 1080 Ti has not been measured on this route.
+
+**Measurement traps found the hard way:**
+
+- An RGP-traced frame runs about 2x slower and changes how queues line up: RGP traces of run 262 said the copy
+  queue never held graphics up; the stamps proved it does. Use RGP within one queue, not across queues.
+- "The copy queue busy (seen from the PC)" (33f0417) is a CPU thread's view, not card time.
+- The card-time line "behind a wait for the copy queue" is attribution by the wait put ahead; the stamps found it
+  about right (run 272: 6.5-10 ms; stamps: 6.8-10.5 ms in all).
+- The story pulls the player back to the prison at about 281 s of game clock; route waits run on the game clock and
+  every route run writes a track (`trackcheck.py`). Void or test runs are marked in `bench.db`'s end reason (263,
+  274, 279).
+- Change code only on measured data (the user's standing rule): 4675d91 was built on inference and changed nothing.
+
+**Upstream (issue larpcity/larp#417), run by a sub-agent:** PRs #4740 (A, barycentrics fallback, ready; review
+answered and the fixes plus a readback test pushed as de137d8), #4741 B, #4742 B2 (mesh hoist), #4743 C, #4744 D
+(drafts, still stacked on A's old head d0d643e: rebase awaits the user). Test build and Mesa patches:
+`Carl-Llewellyn/larp` release `417-test-2`. Texts: `work/upstream/texts-417/`. No AI attribution anywhere.
+Sub-agent leftovers on kermode: `~/larp-build/bary-measure` (a measurement-only switch: never push) and
+`~/larp-build/corpus`.
+
+## History, oldest first
+
+### Where the frame goes (last runs, not yet state-gated)
 
 - Run 164 (5700 XT, merged f1fc0ad): 12.6 fps, 79 ms/frame, "the card about 100% busy", the submitting thread
   waiting for the card ~15 ms a frame. Run 162 (1080 Ti) the same shape. **GPU-bound on both cards**: CPU work
@@ -177,3 +252,43 @@ part of the title's list and host list, and each split changed both, so every ta
 Copies are back to 0.2-0.3 MB a frame. Frames match 268 at each spot (screenshots). The underpass hold of 268 and 269
 is not of the underpass: the story pulls the player back to the prison at about game frame 5300 (route track,
 `trackcheck.py`; bench.py now names such spots in the run's end reason).
+
+## Copy queue: what holds the graphics queue (runs 270-279, 2026-12-09)
+
+Scripts: `tools/bench/analysis/` (README). All runs: option A route, 5700 XT.
+
+| run | build | for | result |
+|---|---|---|---|
+| 270 | `bin-tracy.tables` | game-clock waits, first try | underpass off its spot (prison pull) |
+| 271 | `bin-tracy.clock` (52bd364) | baseline, Tracy + card times | table in "Start here" |
+| 272 | `bin-diag.copyq` (33f0417) | copies by place and size | 6-13k copies a frame, 75-79% of 256 B or less, about 2% exactly adjacent |
+| 273, 274 | `bin-diag.barprobe` | BAR probe | crashed / void (probe bugs, fixed 41fa9ec, 485b44e) |
+| 275 | `bin-diag.barprobe` (485b44e) | heap feed over the BAR | +3.2-4.3 ms CPU a frame |
+| 276 | `bin-diag.copystamps` (a5b9c22) | copy end stamps | graphics stalled 5.5-8.6 ms while copies ran |
+| 277 | `bin-diag.copystamps2` (579029b) | batch start stamps | the stall is execution (5.9-8.5 ms), not queueing (0.2-0.9) |
+| 278 | `bin-diag.copybatches` (a4b186d) | per-batch CSV | 157 us/MB, R2 0.84 |
+| 279 | same | link at 2.5 GT/s (test) | 681 us/MB, R2 0.98 |
+
+How the conclusion was reached, briefly, with the wrong turns:
+
+- Copies' shape (272): joining across gaps would cut 8-13k copies to about 300, but gap bytes have not been
+  announced and may hold a later frame's data: rejected unbuilt.
+- Direct writes over the large BAR (275): 7-10 ms of CPU instead of 4-5.7 ms. Later shown to move the same bytes
+  over the same bus.
+- A fit of the copy queue's "busy seen from the PC" against copies and MB (272) explained nothing (R2 0.18-0.29),
+  and an RGP queue-timing parse of run 262 (`rgp_queues.py`) suggested the copies never stalled graphics. Both were
+  wrong: the first measures sharing of the GPU, the second ran in frames distorted 2x by tracing.
+- Tracy (271): during GPU idle the submitter is mostly in `wait: the line of flights`, and in 58-73% of gaps of 1 ms
+  or more at three spots the GPU restarted before the submitter sent anything (work already sent and held).
+  No CPU zone marks the restart. Hence the stamps.
+- Stamps (276-277): every stretch stamped, the clocks within 1 us. The stall is the batch running.
+- Batch fit (278) and the link test (279): bandwidth.
+
+Copy batch card time, run 278 (all four holds): us = 0.13 x copies + 157 x MB + 55 x runs + 100 (R2 0.84).
+Per frame at street: 8.3 ms bytes, 1.1 copies, 0.4 runs, 0.6 batches = 10.4 fitted, 10.3 measured.
+
+Bytes a frame (run 278 log, "the copy queue per frame"): fed heap 27.7-34.5 MB, buffer objects 15.7-17.2,
+taken buffers 7.6-8.1, pieces 0-2.7. Total 53-62.
+
+Note for the copy path: `copy_send_refs` with `LARP_OPT_COPY_BATCH` puts a global COPY_DEST barrier between runs
+in one list; runs cost about 55 us each in the fit (8-11 a frame).
