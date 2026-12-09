@@ -774,6 +774,15 @@ class Watch:
             proc.kill()
         self.export_tracy(self.tracy_out)
 
+    def focused_class(self):
+        """The class of the window that has keyboard focus (Hyprland), or None."""
+        try:
+            r = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=5,
+                               env={**os.environ, **session_env()})
+            return json.loads(r.stdout).get("class")
+        except (subprocess.SubprocessError, ValueError, OSError):
+            return None
+
     def timed_keys(self):
         """A `timed` run's key presses, by the clock from launch (no state to go by)."""
         elapsed = time.time() - self.t0
@@ -781,6 +790,13 @@ class Watch:
             last = getattr(self, "key_last", {}).get(i, 0)
             if a <= elapsed <= b and elapsed - last >= every:
                 self.key_last = getattr(self, "key_last", {}); self.key_last[i] = elapsed
+                # ydotool types into whatever has focus: only into the game's own window (Wine names it after
+                # the program), never a terminal or anything else on the desktop. Focus is never moved.
+                focus = self.focused_class()
+                if focus not in ("larp.exe", "vesper.exe"):
+                    self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, elapsed, "input",
+                                   f"key {code} skipped: focus is {focus!r}, not the game"))
+                    continue
                 r = subprocess.run(["ydotool", "key", f"{code}:1", f"{code}:0"], capture_output=True, text=True,
                                    env={**os.environ, "YDOTOOL_SOCKET": YDOTOOL_SOCKET})
                 self.c.execute("INSERT INTO phases VALUES(?,?,?,?)", (self.run, elapsed, "input",
