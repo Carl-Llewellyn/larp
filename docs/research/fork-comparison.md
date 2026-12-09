@@ -106,3 +106,16 @@ All holds at the spots' coordinates (track) and on the spots (hold frames, run 2
 No difference beyond run-to-run spread (up to 1 fps at street between two runs of one build): upstream's 85
 commits neither help nor hurt here. Every run held all four spots (track). Run 282 started from the prison-start
 autosave (the others with none): it holds the same spots, so it counts.
+
+### 1080 Ti: both builds crash (runs 286-292, 2026-12-09 afternoon)
+
+- **Ours, merged:** the preload (run 286) is fine: 19,074 translations and 72,592 pipelines, all cached. Both
+  route runs crashed. Run 288 held street, then at the teleport to towers the kernel logged 55
+  `NVRM: Xid 13 ... TEX FORMAT` lines; 30 s later the title wrote to 0x0 (exit 5). Run 291 did the same as street
+  settled (65 Xid lines). Job 319 runs the pre-merge build on the same route, to tell whether the merge did this.
+- **Pascal:** every launch exits with 3 (preload after 195 s, then each launch within ~10 s). A launch with
+  `WINEDEBUG=+seh` (run 292) shows why: NVIDIA's driver (580.196.07) faults on a null read inside
+  `vkCreateComputePipelines` while pascal makes a compute pipeline (`err:vulkan:vkCreateComputePipelines
+  Exception 0xc0000005 in Unix call`). The pack is made for NVIDIA's Windows driver; on makwa it cannot be
+  measured. Jobs 310-312 are held. meshemu's converter reads an Unreal Engine 4.26 pak (`pakchunk0-WindowsNoEditor`),
+  which this title doesn't have: it converts nothing here, whatever the platform.
