@@ -53,7 +53,7 @@ winpath() { echo "Z:${1//\//\\}"; }
 mkdir -p "$LARP_WORK"/{cache,data,logs,profiles}
 
 # Only the switches set here or exported by the caller.
-export LARP_CACHE_DIR="$(winpath "$LARP_WORK/cache")"
+export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(winpath "$LARP_WORK/cache")}"
 # LARP_DATA_DIR (a Windows path) may be given: another settings.ini (and saves) for a comparison run.
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(winpath "$LARP_WORK/data")}"
 export LARP_FRAME_RATE="$rate"
