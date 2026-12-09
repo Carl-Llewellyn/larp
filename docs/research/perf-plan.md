@@ -103,3 +103,46 @@ Check first: each program writes only vertex `t` / primitive `t` from thread `t`
   the first spot's hold, then VK_ERROR_DEVICE_LOST. vkd3d-proton printed **no breadcrumb dump** (no
   `breadcrumb_tracer` lines) on NVIDIA 580; the shader is still unnamed. Next: larp's own DRED-style notes
   (diagnostics `note_op` with device-removed data on) or `LARP_LEAVE_OUT` bisection by pipeline at the street spot.
+
+## Progress (2026-12-09): mesh emulation runs, regions, hoist
+
+What the per-dispatch floor above was, and its cure (5700 XT, RADV, Mesa 26.3.1):
+
+- **Diagnosis (RGP, run 259 overpass trace):** in the main pass, wave occupancy is near 0% while the timeline is packed
+  with small events: about 10,000 emulated mesh draws a frame, each expansion dispatch -> barrier -> raster draw.
+  The command processor runs them in order, so every draw paid its expansion's whole launch/run/finish latency
+  (mean wave 4.5 us). RGP puts barriers at 0.32% of the frame with zero drain: the cost is the chain, not the
+  barrier kind (as LARP_MESH_RING=3 already showed). Each dispatch also ended the render pass: RGP's
+  render-target view shows about 11,000 compute passes a frame, cutting up the compressed 1280x720 G-buffer.
+- Card-time timestamps (LARP_CARD_TIMES) do not distort this. RADV writes them as bottom-of-pipe EOP events with no
+  wait (`radv_CmdWriteTimestamp2`; `radv_flush_before_timestamp_write` is set only for Unreal Engine titles).
+- **Runs are long:** rebuilt per host list from the prison in-control ops dump, single-record indirect mesh draws
+  come in back-to-back groups averaging 18 draws, 76% of draws in groups of 33 or more. Only state setters lie
+  between them.
+- **`LARP_MESH_RUNS` + `LARP_MESH_REGIONS`** (785aa01): one prep pass a run, and each dispatch its own part of the
+  output (region table), so dispatch i+1 no longer waits for draw i. Prison replay c0-1: 84.7 -> 67.3 ms.
+- **`LARP_MESH_HOIST`** (1eb50cb): at a run's second draw the title list is split (as at a memory wait, `list.rs`
+  `split_for_mesh`). The host list so far stays open and takes the run's later dispatches; the new one takes the
+  draws, behind one wait at its start. The run's end closes the list before. Upload blocks keep a copy per host
+  list. All three are on by default.
+- An upper bound that skipped the dispatch->draw wait (run 260) is **not usable**: the draws read the output before
+  it was written, the frame turned to streaks, and the rest of the frame lost its work (ordinary draws -43%).
+
+| AMD, LARP_CARD_TIMES, Tracy | before | hoist | |
+|---|---|---|---|
+| prison replay c0 (runs 256 -> 261) | 67.3 ms (GPU 58.7) | 41.4 ms (GPU 32.2) | frames match at c1 |
+| street (259 -> 262) | GPU 134 ms, mesh 52 | GPU 82 ms, mesh 31 | 6.8 -> 10.0 fps |
+| towers | GPU 97, mesh 39 | GPU 57, mesh 19 | 9.2 -> 10.0 fps (CPU-bound) |
+| overpass | GPU 147, mesh 70 | GPU 85, mesh 38 | 6.2 -> 7.5 fps |
+| underpass | GPU 98, mesh 39 | GPU 42, mesh 15 | 9.1 -> 20.5 fps |
+
+Run 259 (before) was on regions2 (785aa01), not the older baseline. Frames match at every spot. Ordinary draws also
+got cheaper (overpass 45 -> 25 ms) once the G-buffer pass stopped being split.
+
+- **The CPU is now the limit downtown:** GPU busy is 54-77% of the frame, and towers sits at about 100 ms with 57 ms of
+  GPU work. Next: the CPU side from run 262's Tracy captures, including whether hoisting's extra host lists cost CPU.
+- Phase 36 compute (prison RGP's top item) is prison-only: 0 at all four downtown spots.
+- Not yet measured on the 1080 Ti (Pascal also emulates mesh shaders: `mesh shaders supported=false`). The plan is an
+  A/B of `LARP_MESH_HOIST=0` against the default on the same build.
+- Bench: a spots route with `--tracy` takes a Tracy capture per spot (`tracy-run<N>-<spot>.*`, with frame reports), and
+  with `--rgp-at S` one RGP trace per spot, S seconds into its hold (40f3749).

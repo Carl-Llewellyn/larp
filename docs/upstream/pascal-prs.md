@@ -104,6 +104,19 @@ Found while building it:
   2. Frame level: ask an #417 participant with an RTX or RDNA 2+ card to run the bench spot with `LARP_MESH_EMULATION=1` against native and post diffs. DIDI9178 offered a Pascal box; the native side needs someone else.
 - **Evidence:** before/after frames on the 1080 Ti, refusal counts, and the GPU time emulation costs (cardzones). Expect reviewers to ask about the performance cost; meshemu measured 31–44% of GPU time for this approach.
 
+### B2. Mesh emulation speed: runs, regions, hoist (after B)
+- **What:** `785aa01` (one prep pass per run of single-record indirect mesh dispatches, and each dispatch its own part
+  of the output) and `1eb50cb` (a run's dispatches hoisted ahead of its draws, one wait between them).
+- **Why:** on the 5700 XT the emulation's cost was a per-draw dependency chain (about 10,000 a frame) and about
+  11,000 render-pass breaks, not shader work. Hoisting halves GPU time downtown (overpass 147 -> 85 ms) and takes the
+  prison's c0 frame from 67 to 41 ms. Evidence and runs: `docs/research/perf-plan.md` (Progress 2026-12-09).
+- **Needs B merged first:** it changes B's dispatch paths (`draw.rs`, `mesh_emu.rs`, `lower.rs`, `emit/mesh_emu.rs`)
+  and adds a list split in `list.rs` and `host.rs`.
+- **Before opening:** A/B on both families that emulate: Pascal (1080 Ti, NVIDIA 580) and RDNA 1 (5700 XT, RADV). Use
+  frame snapshots at the bench spots, plus cardzone and RGP numbers.
+- **Switches:** upstream's bar asks for a plan for every new `LARP_*` switch. All three default on; they're A/B
+  switches. Propose removing them once both families are confirmed, or keep one documented off switch.
+
 ### C. Wave64 code on 32-lane hosts (NVIDIA)
 - **From:**
   - the f16 partial-wave sum in `2bf0adf`;
@@ -157,7 +170,7 @@ process env.
 
 ### Later, separate tracks (not part of getting Pascal in)
 - Lighting without RT (#1791): `RT_MISS`, the three skipped RT-reading programs, `ambient.rs`. Helps every card without RT.
-- Mesh speed: the vertex-shader and corner paths (meshemu `DESIGN.md`, cicicitroen `meshemu.rs`).
+- Mesh speed: the vertex-shader and corner paths (meshemu `DESIGN.md`, cicicitroen `meshemu.rs`). The batching side is B2 above.
 
 ## Open now, or wait for #417?
 
