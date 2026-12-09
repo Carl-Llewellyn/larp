@@ -404,7 +404,7 @@ impl Feed {
         let t0 = std::time::Instant::now();
         take(from, data, to - from);
         #[cfg(feature = "diagnostics")]
-        bar_probe(t0, start, from, to);
+        bar_probe(t0, start, self.heap.as_ref().map_or(0, |h| h.end - h.start), from, to);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
@@ -420,27 +420,35 @@ impl Feed {
 static BAR_PROBE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 #[cfg(feature = "diagnostics")]
-fn bar_probe(t0: std::time::Instant, start: usize, from: usize, to: usize) {
+fn bar_probe(t0: std::time::Instant, start: usize, heap_len: usize, from: usize, to: usize) {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("LARP_FEED_BAR_PROBE").is_ok_and(|v| v.trim() == "1")) {
         return;
     }
     let upload_ns = t0.elapsed().as_nanos() as u64;
-    // The heap's size: the card buffer's.
-    static BUF: OnceLock<Option<(ID3D12Resource, usize)>> = OnceLock::new();
+    // The heap's size (the feed's heap, known here): the card buffer's. A range past the
+    // buffer is not probed (counted with those not made).
+    static BUF: OnceLock<Option<(ID3D12Resource, usize, usize)>> = OnceLock::new();
     let probe = BUF.get_or_init(|| {
-        let size = RANGE[1].load(Ordering::Acquire).saturating_sub(RANGE[0].load(Ordering::Acquire));
-        let made = crate::host::host()
-            .and_then(|h| h.card_mapped_buffer(crate::hostmem::Pool::FedHeap, size.next_multiple_of(1 << 16)));
+        let size = (heap_len as u64).next_multiple_of(1 << 16);
+        let made = if size == 0 {
+            None
+        } else {
+            crate::host::host().and_then(|h| h.card_mapped_buffer(crate::hostmem::Pool::FedHeap, size))
+        };
         tracing::info!(size, made = made.is_some(), "the fed heap's BAR probe (LARP_FEED_BAR_PROBE)");
-        made.map(|(b, p)| (b, p as usize))
+        made.map(|(b, p)| (b, p as usize, size as usize))
     });
-    let Some((_, base)) = probe else {
+    let Some((_, base, size)) = *probe else {
         BAR_PROBE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
+    if to - start > size {
+        BAR_PROBE[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let t1 = std::time::Instant::now();
-    take(from, (*base + (from - start)) as *mut u8, to - from);
+    take(from, (base + (from - start)) as *mut u8, to - from);
     BAR_PROBE[1].fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
     BAR_PROBE[0].fetch_add(upload_ns, Ordering::Relaxed);
     BAR_PROBE[2].fetch_add((to - from) as u64, Ordering::Relaxed);
