@@ -72,6 +72,17 @@ harness so the two are compared like for like. Vesper's results come from its `V
 - bench.py: the `timed` kind; pkill covers vesper.exe; before a launch of a build with meshemu-conv,
   `tools/bench/meshemu-corner.sh` (the pack launcher's pre-launch "corner" conversion, ported from PowerShell).
 
+## Shader caches
+
+No measured run should compile anything. The translation cache (`work/cache/shaders`, shared by every larp
+build) is keyed by the translator's own source, the host's forms (NVIDIA, wave size, ...) and the translator
+switches set: an entry is reused wherever the output would be the same, and only there. So each build translates
+once per card, in its preload (merged on the 5700 XT: run 280, 19071 translations; the merge changed the
+translator, so the pre-merge entries could not serve it), and every route run since has hit 19071 of 19071 with
+no pipeline made without its blob. Each build's preload sets the same translator switches as its route runs
+(pascal: `LARP_RT_MISS=1` in both). Vesper's warm-up fills its own cache. `fork_compare.py` prints each run's
+counters and flags any run that compiled while measured.
+
 ## Caveats
 
 - The forks are built for Windows (native D3D12 and the Agility SDK); here they run on vkd3d-proton.

@@ -87,6 +87,16 @@ def main():
                 if v:
                     ms = [b for a, b in v]
                     print(f"   last {WINDOW} s: {len(v)} reports, ms/frame median {st.median(ms):.1f} (fps {1000/st.median(ms):.1f}), p90 {pct(ms, .9):.1f}")
+        # Caches: a route or timed run should translate nothing and make no pipeline without its blob (its preload
+        # or warm-up did); misses here mean the run compiled shaders while it was being measured.
+        cache = {}
+        for raw in open(log, errors="replace"):
+            for k in ("shader_cache_hits", "shader_cache_misses", "created_without_blob", "loaded_with_blob"):
+                if (m := re.search(rf"\b{k}=(\d+)", ANSI.sub("", raw))):
+                    cache[k] = int(m.group(1))
+        if cache:
+            print("   caches: " + ", ".join(f"{k} {v}" for k, v in cache.items())
+                  + ("   <-- compiled during the run" if cache.get("shader_cache_misses") or cache.get("created_without_blob") else ""))
         snap = [l for l in open(log, errors="replace") if l.startswith("# snapshots=")]
         if snap:
             print(f"   frames: {snap[0].split('=')[1].split()[0]}")
