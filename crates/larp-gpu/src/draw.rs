@@ -2456,7 +2456,7 @@ impl State {
         let block = blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         let id = list.id();
         // a copy in another host list serves this one when both are of one split
-        let serves = |other: u64| other == id || (share.contains(&other) && share.contains(&id));
+        let serves = |other: u64| other == id || (share.contains(&other) && share.contains(&id)); // Self::same_list
         if block.copy.is_none() || !serves(block.copy_list) {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
@@ -2912,9 +2912,12 @@ impl State {
     /// every list's upload memory before any list runs: the copies of upload blocks made in
     /// either serve both ([`Self::upload_share`]). What `pre` was last given (pipeline, root
     /// signatures, heaps, root arguments) is kept for its next bind ([`Self::use_list`]).
+    ///
+    /// The part stays: no wait lies between the lists, so the title's memory a table was built
+    /// from cannot change between them, and a table built in either stands in both
+    /// ([`Self::same_list`]).
     pub(crate) fn replay_split(&mut self, pre: &HostList, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
-        self.part += 1;
         if self.upload_share.is_empty() {
             self.upload_share.push(pre.id());
         }
@@ -2928,6 +2931,12 @@ impl State {
         });
         self.set_again(list);
         self.cache_list = list.id();
+    }
+
+    /// Host lists `a` and `b` are one, or of one split for hoisted mesh runs: they go to the card
+    /// in one submission and land together, so memory one of them holds serves the other.
+    fn same_list(&self, a: u64, b: u64) -> bool {
+        a == b || (self.upload_share.contains(&a) && self.upload_share.contains(&b))
     }
 
     /// The next bind is into host list `list`: when it is not the list the bind state is of,
@@ -5981,7 +5990,7 @@ impl State {
         };
         let stands = built.made
             && built.part == self.part
-            && built.list == list.id()
+            && self.same_list(built.list, list.id())
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
@@ -6004,7 +6013,7 @@ impl State {
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
-                && built.list == list.id()
+                && self.same_list(built.list, list.id())
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
