@@ -603,10 +603,18 @@ class Watch:
             return
         r = self.state.get("route") or {}
         spot, stage = r.get("spot"), r.get("stage")
-        if spot is None or stage != "hold":
-            return
         name = f"{r.get('laps', 0)}-{spot}" if r.get("laps") else str(spot)
         captures = getattr(self, "route_tracy", [])
+        # A spot's capture is its hold only: the hold is timed on the game's clock (route.rs `GameInstant`),
+        # so its length in seconds follows the frame rate; tracy-capture saves and ends on SIGINT.
+        proc = getattr(self, "tracy_proc", None)
+        if (captures and proc and proc.poll() is None and getattr(self, "tracy_ended", None) is not proc
+                and (stage != "hold" or captures[-1][0] != name)):
+            proc.send_signal(signal.SIGINT)  # once: a second SIGINT may end it unsaved
+            self.tracy_ended = proc
+            self.mark("tracy", f"{captures[-1][0]}: capture ended with its hold")
+        if spot is None or stage != "hold":
+            return
         if self.p.get("tracy") and name not in [n for n, _, _ in captures]:
             proc = getattr(self, "tracy_proc", None)
             if proc and proc.poll() is None:  # the last spot's capture still running: Tracy takes one at a time
@@ -617,7 +625,7 @@ class Watch:
                     proc.kill()
             out = WORK / "profiles" / f"tracy-run{self.run}-{name}.tracy"
             out.parent.mkdir(exist_ok=True)
-            secs = int(self.p.get("spot_secs", 52))
+            secs = int(self.p.get("spot_secs", 120))  # a cap: the capture ends with the hold (above)
             self.tracy_proc = subprocess.Popen(
                 [str(TRACY_BUILD / "capture/tracy-capture"), "-a", "127.0.0.1", "-o", str(out), "-f", "-s", str(secs)],
                 stdout=open(out.with_suffix(".capture.log"), "w"), stderr=subprocess.STDOUT)

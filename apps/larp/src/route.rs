@@ -69,6 +69,7 @@ macro_rules! natives {
 natives! {
     PLAYER_PED_ID = "PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, 0x450_4480;
     GET_FRAME_COUNT = "GET_FRAME_COUNT", 0x030E_FF3E_8820_56A7, 0x3E8_5700;
+    GET_GAME_TIMER = "GET_GAME_TIMER", 0x582C_0998_B098_1713, 0x3E8_5810;
     GET_ID_OF_THIS_THREAD = "GET_ID_OF_THIS_THREAD", 0x9410_969F_AAAD_A3CB, 0x446_8FF0;
     GET_ENTITY_COORDS = "GET_ENTITY_COORDS", 0x6C66_0BB2_5792_A0F9, 0x3C0_9D00;
     SET_ENTITY_COORDS_NO_OFFSET = "SET_ENTITY_COORDS_NO_OFFSET", 0x53E2_5C7A_DC65_CCAE, 0x3C1_36D0;
@@ -834,7 +835,7 @@ enum Phase {
     /// Until the player is in the world.
     WaitPlayer,
     /// The settling time after it.
-    Settle(Instant),
+    Settle(GameInstant),
     /// The route's first steps.
     Setup,
     /// downtown: the player held at the corner until the ground loads.
@@ -850,11 +851,11 @@ enum Phase {
     /// spots: the player held high over spot `i` until its ground loads.
     SpotGround(usize, Instant),
     /// spots: on spot `i`'s ground, frozen; streaming and first-use work settle.
-    SpotSettle(usize, Instant),
+    SpotSettle(usize, GameInstant),
     /// spots: spot `i` held and measured.
-    SpotHold(usize, Instant),
+    SpotHold(usize, GameInstant),
     /// spots: after spot `i`'s hold, the player free to walk ([`bench::spot_walk`]).
-    SpotWalk(usize, Instant),
+    SpotWalk(usize, GameInstant),
     Stopped,
 }
 
@@ -996,7 +997,7 @@ impl Driver {
                         "bench route: the player is in the world; setup starts in {} s",
                         SETTLE.as_secs()
                     );
-                    Phase::Settle(Instant::now())
+                    Phase::Settle(GameInstant::now())
                 } else {
                     Phase::WaitPlayer
                 }
@@ -1118,7 +1119,7 @@ impl Driver {
                     let spot = &bench::spots()[i];
                     tracing::info!("bench route: spots: holding {} for {} s", spot.name, spot.hold);
                     bench::set_stage(i, "hold");
-                    Phase::SpotHold(i, Instant::now())
+                    Phase::SpotHold(i, GameInstant::now())
                 }
             }
             Phase::SpotHold(i, since) => {
@@ -1126,13 +1127,21 @@ impl Driver {
                 let spots = bench::spots();
                 if since.elapsed().as_secs_f32() < spots[i].hold {
                     Phase::SpotHold(i, since)
-                } else if bench::spot_walk().is_some() {
-                    freeze(player()?, false)?;
-                    bench::set_stage(i, "walk");
-                    tracing::info!("bench route: spots: {} walk", spots[i].name);
-                    Phase::SpotWalk(i, Instant::now())
                 } else {
-                    next_spot(i)?
+                    tracing::info!(
+                        spot = spots[i].name,
+                        game_s = since.elapsed().as_secs_f32(),
+                        wall_s = since.wall.elapsed().as_secs_f32(),
+                        "bench route: spots: hold done (game clock)"
+                    );
+                    if bench::spot_walk().is_some() {
+                        freeze(player()?, false)?;
+                        bench::set_stage(i, "walk");
+                        tracing::info!("bench route: spots: {} walk", spots[i].name);
+                        Phase::SpotWalk(i, GameInstant::now())
+                    } else {
+                        next_spot(i)?
+                    }
                 }
             }
             Phase::SpotWalk(i, since) => {
@@ -1244,7 +1253,7 @@ fn spot_ground(i: usize, since: Instant) -> Step<Phase> {
                 spot.heading,
                 bench::spot_settle().as_secs()
             );
-            Ok(Phase::SpotSettle(i, Instant::now()))
+            Ok(Phase::SpotSettle(i, GameInstant::now()))
         }
         Some(_) => Ok(Phase::SpotGround(i, since)),
         None if since.elapsed() > bench::ground_wait().unwrap_or(GROUND_WAIT) && bench::skip_no_ground() => {
@@ -1446,6 +1455,30 @@ fn int_result(n: Native) -> Step<i64> {
     Ok(i64::from(call(n, &[])?[0] as u32 as i32))
 }
 
+/// The game's own clock (`GET_GAME_TIMER`, ms), read once a frame by [`tick`]; -1 until read.
+static GAME_MS: AtomicI64 = AtomicI64::new(-1);
+
+/// A moment on the game's clock ([`GAME_MS`]): the route's settles, holds and walks are
+/// timed on it, not on the machine's, so they move with the game (and its story) whatever
+/// the frame rate: a slow build's spot takes longer in seconds but as long in the game's
+/// time. Loading waits stay on the machine's clock (`Instant`): streaming is real time.
+#[derive(Clone, Copy, Debug)]
+struct GameInstant {
+    ms: i64,
+    /// The machine's moment, for the logs.
+    wall: Instant,
+}
+
+impl GameInstant {
+    fn now() -> GameInstant {
+        GameInstant { ms: GAME_MS.load(Ordering::Relaxed), wall: Instant::now() }
+    }
+
+    fn elapsed(self) -> Duration {
+        Duration::from_millis((GAME_MS.load(Ordering::Relaxed) - self.ms).max(0) as u64)
+    }
+}
+
 /// Once per game frame, in the elected script thread: one step of the route.
 ///
 /// This runs on every PLAYER_ENTITY call, before the same-frame early-out, so
@@ -1481,6 +1514,14 @@ fn tick() {
         return;
     }
     LAST_FRAME.store(frame, Ordering::Relaxed);
+    match int_result(GET_GAME_TIMER) {
+        Ok(ms) => GAME_MS.store(ms, Ordering::Relaxed),
+        Err(e) => {
+            driver.phase = Phase::Stopped;
+            drop(state);
+            return stop(&e);
+        }
+    }
     track(frame, &driver.phase);
     if let Err(e) = driver.step() {
         driver.phase = Phase::Stopped;
@@ -1490,8 +1531,8 @@ fn tick() {
 }
 
 /// The track (`LARP_ROUTE_TRACK`, a file): where the player is, a few times a second, as
-/// `secs,frame,phase,spot,x,y,z` lines; seconds from the track's first line, the game's frame
-/// count, the route's phase and its spot (if any). It shows a run that left its route: the
+/// `secs,frame,game_ms,phase,spot,x,y,z` lines; seconds from the track's first line, the game's frame
+/// count and clock ([`GAME_MS`]), the route's phase and its spot (if any). It shows a run that left its route: the
 /// story taking the player somewhere else, a fall, a teleport. `LARP_ROUTE_TRACK_MS`: the
 /// spacing, default 250.
 struct Track {
@@ -1512,7 +1553,7 @@ fn track(frame: i64, phase: &Phase) {
         match std::fs::File::create(&path) {
             Ok(f) => {
                 let mut out = std::io::BufWriter::new(f);
-                let _ = writeln!(out, "secs,frame,phase,spot,x,y,z");
+                let _ = writeln!(out, "secs,frame,game_ms,phase,spot,x,y,z");
                 tracing::info!(path, every_ms = every, "bench route: track");
                 Some(Track { out, start: Instant::now(), last: None, every: Duration::from_millis(every) })
             }
@@ -1535,7 +1576,12 @@ fn track(frame: i64, phase: &Phase) {
     };
     let (name, spot) = phase.label();
     let spot = spot.and_then(|i| bench::spots().get(i)).map_or("", |s| s.name.as_str());
-    let _ = writeln!(t.out, "{:.3},{frame},{name},{spot},{x:.2},{y:.2},{z:.2}", (now - t.start).as_secs_f64());
+    let _ = writeln!(
+        t.out,
+        "{:.3},{frame},{},{name},{spot},{x:.2},{y:.2},{z:.2}",
+        (now - t.start).as_secs_f64(),
+        GAME_MS.load(Ordering::Relaxed)
+    );
     let _ = t.out.flush();
 }
 
