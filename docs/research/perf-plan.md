@@ -46,6 +46,11 @@ graphics idle 8-16.
    SDMA" (it does not: RADV exposes no transfer queue, so vkd3d-proton puts the copy queue on async compute, and
    RADV makes each copy a compute dispatch).
 
+**Upstream merge and fork comparison (2026-12-09, later):** upstream/main 948acdd merged as 06f0c965 (branch
+`perf/upstream-merge-1209`); ours against pascal-gtx10 (1080 Ti) and vesper-rdna1 (5700 XT) queued as jobs
+302-317: `docs/research/fork-comparison.md`, results with `tools/bench/analysis/fork_compare.py`. Every bench run
+now starts with no story save (bench.py `clear_saves`).
+
 **Open, in order (the user decides):**
 
 - B. Swap the two cards' slots so the 5700 XT gets the x16 port (user, by hand), then a route run with
