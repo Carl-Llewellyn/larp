@@ -1079,6 +1079,12 @@ def cmd_daemon(a):
                                           "waiting": "no graphical session (login) yet"}))
             time.sleep(5)
             continue
+        if j and (WORK / "saves" / "in-game").exists() and (WORK / "saves" / "in-game").read_text().strip() == "mine":
+            # The user's own playthrough is in the game (play.sh --save-swap): a run would start from it.
+            STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True,
+                                          "waiting": "your saves are in the game: ./play.sh --save-swap to swap the prison save back"}))
+            time.sleep(10)
+            continue
         if not j:
             STATUS.write_text(json.dumps({"t": time.time(), "daemon_pid": os.getpid(), "idle": True}))
             time.sleep(3)
