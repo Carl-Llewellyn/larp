@@ -48,6 +48,13 @@ pub(crate) fn mesh_fast_indexed() -> bool {
     })
 }
 
+/// Runs of single-record indirect mesh dispatches share one prep pass (`crate::mesh_emu::Run`):
+/// on unless `LARP_MESH_RUNS=0`.
+pub(crate) fn mesh_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_RUNS", "one prep pass a run of single-record indirect mesh dispatches")
+}
+
 /// Mesh vertex mode (`crate::pipeline::host` `mesh_emulation`): off unless `LARP_MESH_FAST=1`.
 pub(crate) fn mesh_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
