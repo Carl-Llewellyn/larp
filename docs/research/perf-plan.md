@@ -146,3 +146,15 @@ got cheaper (overpass 45 -> 25 ms) once the G-buffer pass stopped being split.
   A/B of `LARP_MESH_HOIST=0` against the default on the same build.
 - Bench: a spots route with `--tracy` takes a Tracy capture per spot (`tracy-run<N>-<spot>.*`, with frame reports), and
   with `--rgp-at S` one RGP trace per spot, S seconds into its hold (40f3749).
+
+### Upload sharing and per-list bind state (4675d91, run 263): no gain
+
+The hoist (run 262) raised the CPU side downtown: per-list submit steps 2 to 15-37 us, lists 200 to 310-450 a frame,
+copies 0.3 to 7-12 MB a frame. 4675d91 made the split lists share upload-block copies and keep their own bind state.
+Run 263 (`bin-tracy.hoist2`, same route and settings as 262) changed none of those figures: steps per list, lists a
+frame and copies stayed the same, so upload blocks are not what the steps are, and the cause is still unmeasured
+(the Tracy build does not split steps by source; a diagnostics build's `StepFrom` counters do). Frames match 262 at
+every spot (screenshots). Frame time moved by more than the change can explain (underpass GPU busy 42 to 65 ms), so
+two route runs of one build are needed to know the run-to-run spread before small changes are judged.
+
+Per-spot CPU split, any run: `tools/bench/cpusplit.py work/profiles/tracy-run<N>-<spot> ...`
