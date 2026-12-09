@@ -46,15 +46,17 @@ fn on_demand(frame: u64) -> bool {
 /// ahead of the one that shows them (of the 142 lists a world frame sent
 /// between two presents, 93 were recorded before the first), so one
 /// stretch holds from a tenth of a frame's operations to nearly all. The
-/// stretch in hand is not taken: part of it is over.
-pub fn key() {
+/// stretch in hand is not taken: part of it is over. The frame asked for (its picture is
+/// `frame-<n>.png`), 0 without a capture folder.
+pub fn key() -> u64 {
     if folder().is_none() {
         tracing::warn!("capture key: no capture folder (LARP_CAPTURE; CAPTURE=1 at the launch); nothing captured");
-        return;
+        return 0;
     }
     let frame = crate::queue::presented() + 3;
     NOW.store(frame, std::sync::atomic::Ordering::Relaxed);
     tracing::debug!(frame, "capture key: this frame is captured with its targets");
+    frame
 }
 
 /// The capture that what is recorded now belongs to, `window` being the

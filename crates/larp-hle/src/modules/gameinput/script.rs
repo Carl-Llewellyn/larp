@@ -33,6 +33,8 @@
 //!         wheel <delta>           mouse wheel (signed, after inversion)
 //!         mbuttons <mask>         the mouse buttons held (larp's MB_ bits)
 //!         capture <0|1>           whether the mouse is captured
+//!         shot                    a picture of a frame (`LARP_CAPTURE`): the
+//!                                 log names the step's frame and the picture's
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
@@ -136,6 +138,7 @@ enum What {
     Wheel(i32),
     MouseButtons(u32),
     Capture(bool),
+    Shot,
 }
 
 impl What {
@@ -181,6 +184,7 @@ impl fmt::Display for What {
             What::Wheel(d) => write!(f, "wheel {d}"),
             What::MouseButtons(m) => write!(f, "mbuttons {m}"),
             What::Capture(on) => write!(f, "capture {}", u8::from(on)),
+            What::Shot => write!(f, "shot"),
         }
     }
 }
@@ -283,9 +287,10 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["wheel", d] => What::Wheel(number(d, "wheel delta")?),
         ["mbuttons", m] => What::MouseButtons(number(m, "button mask")?),
         ["capture", on] => What::Capture(number::<u8>(on, "0 or 1")? != 0),
+        ["shot"] => What::Shot,
         _ => {
             return Err(
-                "not a step (press, down, up, stick, trigger, key, keypress, mouse, wheel, mbuttons, capture)".into(),
+                "not a step (press, down, up, stick, trigger, key, keypress, mouse, wheel, mbuttons, capture, shot)".into(),
             );
         }
     })
@@ -570,6 +575,10 @@ impl Scripted {
             What::Wheel(d) => mouse::inject_wheel(d),
             What::MouseButtons(m) => mouse::inject_buttons(m),
             What::Capture(on) => mouse::inject_capture(on),
+            What::Shot => {
+                let picture = larp_gpu::capture::key();
+                tracing::info!(frames = anchor_frames(), picture, "input script: shot (frame-<picture>.png)");
+            }
         }
     }
 
