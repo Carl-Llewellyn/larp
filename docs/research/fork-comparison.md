@@ -126,3 +126,23 @@ The shared cache was not the cause: on caches of its own pascal still exits with
 threads). Run 294 (6 threads while held, the launcher's setting) ran 22 min without a crash, at ~50 pipelines a
 minute with 58,391 to go; stopped by hand. Suspect: many compiles at once on NVIDIA's Linux driver (the pack's
 launcher says to use 2 threads if the first start crashes). Job 322: its precompile exactly as its launcher runs it.
+
+### Pascal on the 1080 Ti: what the crash is not (runs 297-306)
+
+Every launch of pascal (published c9ebe03 or ours with plumbing) on makwa's 1080 Ti dies with exit 3. Wine's
+exception trace (run 292): NVIDIA's driver (580.196.07) reads 0x2c8 inside `vkCreateComputePipelines`. Ruled out,
+one run each:
+
+| suspect | test | result |
+|---|---|---|
+| our shared caches | fresh caches of its own (`LARP_CACHE_DIR`, `__GL_SHADER_DISK_CACHE_PATH`) | crashes (295) |
+| compile threads | the launcher's own 2 (6 held) | crashes (297, 26 s) |
+| its reloaded pipeline blobs | blobs set aside | crashes (298) |
+| one bad shader | vkd3d dumps (300, 301) end on the same compute shader, title 95988cc1e16f1d89 (diag build, 303); left out | crashes on another (305) |
+| file descriptors | sampled each second (306) | 770 open, limit 1,048,576 |
+
+What fits: the fault comes after about 2,200 compute shaders compiled (2174, 2169, 2266 in runs 300, 301, 305),
+whichever they are; a first launch on empty caches compiles slowly (translations) and so lasted 22 minutes
+(294). Our own build made 72,592 pipelines on the same card and driver without this (286); pascal differs in its
+translator's output and the meshemu proxy in front of vkd3d-proton (pascal refuses to run without it on this card).
+Diagnostic build (one log line): branch `diag-shader-hash` in `~/larp-build/forks/pascal-diag` on kermode.
