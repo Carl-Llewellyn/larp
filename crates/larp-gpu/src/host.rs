@@ -1082,6 +1082,14 @@ struct CopyStamps {
     mapped: *const u64,
     /// The fence value each slot was stamped ahead of (0: none yet).
     values: Vec<std::sync::atomic::AtomicU64>,
+    /// The fence value each slot's batch start was stamped for, and when (in the copy queue's ticks,
+    /// through our clock) its first copy list was sent.
+    starts: Vec<std::sync::atomic::AtomicU64>,
+    sent: Vec<std::sync::atomic::AtomicU64>,
+    /// The copy queue's clock against ours: (its ticks, ours, read at), re-read each second.
+    clock: Mutex<(u64, u64, std::time::Instant)>,
+    /// Our clock's ticks a second.
+    qpf: u64,
     /// The stamp lists sent and not known to have run: the fence value each went ahead of.
     lists: Mutex<Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>,
     /// Signals not stamped (no list free).
@@ -1129,7 +1137,7 @@ impl Host {
         let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: COPY_STAMP_SLOTS * 8,
+            Width: COPY_STAMP_SLOTS * 16,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -1143,7 +1151,7 @@ impl Host {
                 .CreateQueryHeap(
                     &D3D12_QUERY_HEAP_DESC {
                         Type: D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
-                        Count: COPY_STAMP_SLOTS as u32,
+                        Count: 2 * COPY_STAMP_SLOTS as u32,
                         NodeMask: 0,
                     },
                     &mut heap,
@@ -1156,12 +1164,19 @@ impl Host {
             let back = back?;
             let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).ok()?;
-            std::ptr::write_bytes(p as *mut u8, 0, (COPY_STAMP_SLOTS * 8) as usize);
+            std::ptr::write_bytes(p as *mut u8, 0, (COPY_STAMP_SLOTS * 16) as usize);
+            let (mut cc, mut cq, mut qpf) = (0u64, 0u64, 0i64);
+            self.copy_queue.GetClockCalibration(&mut cc, &mut cq).ok()?;
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpf);
             Some(CopyStamps {
                 heap: heap?,
                 _back: back,
                 mapped: p as *const u64,
                 values: (0..COPY_STAMP_SLOTS).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+                starts: (0..COPY_STAMP_SLOTS).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+                sent: (0..COPY_STAMP_SLOTS).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+                clock: Mutex::new((cc, cq, std::time::Instant::now())),
+                qpf: qpf.max(1) as u64,
                 lists: Mutex::new(Vec::new()),
                 skipped: std::sync::atomic::AtomicU64::new(0),
             })
@@ -1172,6 +1187,53 @@ impl Host {
     fn copy_stamp(&self, value: u64) {
         let Some(st) = self.copy_stamps() else { return };
         let slot = (value % COPY_STAMP_SLOTS) as u32;
+        if self.copy_stamp_at(st, value, 2 * slot) {
+            st.values[slot as usize].store(value, Ordering::Release);
+        }
+    }
+
+    /// At the top of the first copy list behind the copy fence's last signal, whose signal will be
+    /// `value`: the batch's start stamp, written when the copy queue begins that list. Its slot.
+    fn copy_stamp_begin(&self, list: &ID3D12GraphicsCommandList, value: u64) -> Option<usize> {
+        let st = self.copy_stamps()?;
+        let slot = (value % COPY_STAMP_SLOTS) as usize;
+        let index = 2 * slot as u32 + 1;
+        st.starts[slot].store(0, Ordering::Release);
+        // SAFETY: an open list of the copy queue's; the heap and buffer live as long as the run.
+        unsafe {
+            list.EndQuery(&st.heap, D3D12_QUERY_TYPE_TIMESTAMP, index);
+            list.ResolveQueryData(&st.heap, D3D12_QUERY_TYPE_TIMESTAMP, index, 1, &st._back, u64::from(index) * 8);
+        }
+        Some(slot)
+    }
+
+    /// The batch whose start stamp is in `slot` was just sent: when, in the copy queue's ticks
+    /// through our clock.
+    fn copy_stamp_sent(&self, value: u64, slot: usize) {
+        let Some(st) = self.copy_stamps() else { return };
+        let mut ours = 0i64;
+        // SAFETY: a plain read of our clock.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ours) };
+        let sent = {
+            let mut clock = st.clock.lock().unwrap_or_else(|e| e.into_inner());
+            if clock.2.elapsed().as_secs() >= 1 {
+                let (mut cc, mut cq) = (0u64, 0u64);
+                // SAFETY: a plain query of our queue.
+                if unsafe { self.copy_queue.GetClockCalibration(&mut cc, &mut cq) }.is_ok() {
+                    *clock = (cc, cq, std::time::Instant::now());
+                }
+            }
+            // SAFETY: a plain query.
+            let hz = unsafe { self.copy_queue.GetTimestampFrequency() }.unwrap_or(0);
+            let d = (ours as i128 - clock.1 as i128) * hz as i128 / st.qpf as i128;
+            (clock.0 as i128 + d).max(0) as u64
+        };
+        st.sent[slot].store(sent, Ordering::Release);
+        st.starts[slot].store(value, Ordering::Release);
+    }
+
+    /// A stamp list on the copy queue into query `index`, kept until the fence passes `value`.
+    fn copy_stamp_at(&self, st: &CopyStamps, value: u64, index: u32) -> bool {
         // SAFETY: a plain query.
         let done = unsafe { self.copy_fence.GetCompletedValue() };
         let mut lists = st.lists.lock().unwrap_or_else(|e| e.into_inner());
@@ -1200,20 +1262,20 @@ impl Host {
         };
         let Some((a, l)) = made else {
             st.skipped.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         };
-        st.values[slot as usize].store(value, Ordering::Release);
         // SAFETY: an open list of the copy queue's type; the heap and buffer live as long as the run.
         let sent = unsafe {
-            l.EndQuery(&st.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot);
-            l.ResolveQueryData(&st.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot, 1, &st._back, u64::from(slot) * 8);
+            l.EndQuery(&st.heap, D3D12_QUERY_TYPE_TIMESTAMP, index);
+            l.ResolveQueryData(&st.heap, D3D12_QUERY_TYPE_TIMESTAMP, index, 1, &st._back, u64::from(index) * 8);
             l.Close().map(|_| self.copy_queue.ExecuteCommandLists(&[Some(l.cast().expect("a command list"))]))
         };
-        if sent.is_err() {
-            st.values[slot as usize].store(0, Ordering::Release);
-            st.skipped.fetch_add(1, Ordering::Relaxed);
-        }
         lists.push((value, a, l));
+        if sent.is_err() {
+            st.skipped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     /// The copy queue's and graphics queue's clocks against ours, read now: whether their
@@ -1260,11 +1322,25 @@ pub(crate) fn copies_done_at(value: u64, queue_hz: u64) -> Option<u64> {
         return None;
     }
     // SAFETY: inside the mapped read-back buffer; written by the card before the fence passed `value`.
-    let ticks = unsafe { std::ptr::read_volatile(st.mapped.add(slot)) };
+    let ticks = unsafe { std::ptr::read_volatile(st.mapped.add(2 * slot)) };
     let host = host_if_initialized()?;
     // SAFETY: a plain query.
     let copy_hz = unsafe { host.copy_queue.GetTimestampFrequency().ok()? };
     (ticks != 0 && copy_hz == queue_hz).then_some(ticks)
+}
+
+/// When the batch of copies behind copy-fence `value` was sent (through our clock) and began on the
+/// card, in the copy queue's ticks (`None`: not stamped). Read as [`copies_done_at`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copies_began_at(value: u64) -> Option<(u64, u64)> {
+    let st = COPY_STAMPS.get()?.as_ref()?;
+    let slot = (value % COPY_STAMP_SLOTS) as usize;
+    if st.starts[slot].load(Ordering::Acquire) != value {
+        return None;
+    }
+    // SAFETY: as in `copies_done_at`.
+    let began = unsafe { std::ptr::read_volatile(st.mapped.add(2 * slot + 1)) };
+    (began != 0).then(|| (st.sent[slot].load(Ordering::Acquire), began))
 }
 
 /// Diagnostics: copy-queue signals not stamped (no stamp list free).
@@ -8723,6 +8799,11 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         copy_clock_sent();
+        // Diagnostics: the first copies behind the fence's last signal; their first list takes the
+        // batch's start stamp (`LARP_COPY_STAMPS`).
+        #[cfg(feature = "diagnostics")]
+        let mut stamp_start = (!COPIES_UNSIGNALLED.load(Ordering::Relaxed))
+            .then(|| self.copy_sent.load(Ordering::Acquire) + 1);
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             #[cfg(feature = "diagnostics")]
             let mut prev = None;
@@ -8758,6 +8839,8 @@ impl Host {
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
                 // stay live until `number` finishes; global COPY_DEST->COPY_DEST
                 // enhanced barrier orders overlapping runs on a COPY queue.
+                #[cfg(feature = "diagnostics")]
+                let start_slot = stamp_start.take().and_then(|v| self.copy_stamp_begin(&list, v).map(|s| (v, s)));
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         for r_idx in 0..count {
@@ -8771,6 +8854,10 @@ impl Host {
                         Ok(())
                     })
                 };
+                #[cfg(feature = "diagnostics")]
+                if let (Some((v, s)), true) = (start_slot, sent.is_ok()) {
+                    self.copy_stamp_sent(v, s);
+                }
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
@@ -8792,6 +8879,8 @@ impl Host {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
+            #[cfg(feature = "diagnostics")]
+            let start_slot = stamp_start.take().and_then(|v| self.copy_stamp_begin(&list, v).map(|s| (v, s)));
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
@@ -8802,6 +8891,10 @@ impl Host {
                     Ok(())
                 })
             };
+            #[cfg(feature = "diagnostics")]
+            if let (Some((v, s)), true) = (start_slot, sent.is_ok()) {
+                self.copy_stamp_sent(v, s);
+            }
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }

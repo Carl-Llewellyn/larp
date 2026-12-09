@@ -906,6 +906,14 @@ struct Gaps {
     copy_done: Sum,
     copy_unstamped: Sum,
     copy_lag: [Sum; 5],
+    /// Of `copy_running`: before the batch waited for began on the card, and while it ran; and per
+    /// stretch, the batch's own times: from its first list's send to that list's start, and from then to its end.
+    /// `copy_nostart`: stretches whose batch had no start stamp.
+    copy_before_start: Sum,
+    copy_executing: Sum,
+    batch_queued: Sum,
+    batch_ran: Sum,
+    copy_nostart: Sum,
 }
 
 impl Sum {
@@ -962,6 +970,16 @@ fn between(queue: usize, late: u64, hz: u64) -> Gaps {
                         Some(done) => {
                             let running = done.clamp(cut, s.start) - cut;
                             gaps.copy_running.add(running);
+                            match crate::host::copies_began_at(s.sent.copy) {
+                                Some((sent, began)) if began <= done => {
+                                    let before = began.clamp(cut, cut + running) - cut;
+                                    gaps.copy_before_start.add(before);
+                                    gaps.copy_executing.add(running - before);
+                                    gaps.batch_queued.add(began.saturating_sub(sent).max(1));
+                                    gaps.batch_ran.add((done - began).max(1));
+                                }
+                                _ => gaps.copy_nostart.add(running.max(1)),
+                            }
                             gaps.copy_done.add(s.start - cut - running);
                             let us = |u: u64| hz * u / 1_000_000;
                             let k = if done > s.start {
@@ -1093,6 +1111,23 @@ pub(crate) fn report() {
                 l[3].stretches, ms(l[3].ticks) / frames,
                 l[4].stretches,
                 crate::host::copy_stamps_skipped(),
+            );
+            let per = |s: Sum| ms(s.ticks) / s.stretches.max(1) as f64;
+            tracing::info!(
+                "copy queue stamps{tag}, the batches (LARP_COPY_STAMPS), per frame over {frames:.0} frames: of the time \
+                 the copies waited for still ran, {:.3} ms before their batch began on the card and {:.3} ms while it \
+                 ran ({} stretches with no start stamp, {:.3} ms); the batches waited for: from sent to begun on the \
+                 card {:.3} ms on average (longest {:.3}), from begun to done {:.3} ms on average (longest {:.3}), \
+                 over {} batches",
+                ms(gaps.copy_before_start.ticks) / frames,
+                ms(gaps.copy_executing.ticks) / frames,
+                gaps.copy_nostart.stretches,
+                ms(gaps.copy_nostart.ticks) / frames,
+                per(gaps.batch_queued),
+                ms(gaps.batch_queued.longest),
+                per(gaps.batch_ran),
+                ms(gaps.batch_ran.longest),
+                gaps.batch_ran.stretches,
             );
             if queue == crate::queues::GRAPHICS
                 && let Some(h) = crate::host::host_if_initialized()
