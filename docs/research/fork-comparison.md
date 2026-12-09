@@ -1,7 +1,8 @@
 # Fork comparison (queued 2026-12-09): ours against pascal-gtx10 and vesper-rdna1
 
 Both forks were reported to give high fps on our two cards. This compares them with our builds on makwa, the same
-machine, the same Wine and vkd3d-proton, the same game build, every run starting with no story save.
+machine, the same Wine and vkd3d-proton, the same game build, every run (from job 306) starting from the same
+save: the autosave a new game makes as the prison sequence begins (SARC0015; one dialogue to skip).
 
 Read the results: `python3 tools/bench/analysis/fork_compare.py` (every run from job 297 on), or with run ids.
 
@@ -59,9 +60,13 @@ harness so the two are compared like for like. Vesper's results come from its `V
 
 ## Bench changes made for this
 
-- Every run starts with no story save: a new game autosaves at the prologue's start (SARC0015) and the next run
-  then loaded it. `Watch.clear_saves` moves `SARC*` out of the run's data folder into
-  `work/save-backup-bench/run-<N>/` before launch (the user's own saves are in `work/save-backup-20261209/`).
+- Saves: every run starts from the prison-start autosave (SARC0015, kept in both data folders); any other story
+  save is moved out of the run's data folder into `work/save-backup-bench/run-<N>/` before launch
+  (`Watch.clear_saves`; the user's own saves are in `work/save-backup-20261209/`). Runs 283-286 ran with no save at
+  all (an extra cinematic to skip): consistent among themselves, so the 5700 XT merge result stands. Vesper keeps
+  saves in its own folder: its warm-up run makes its own prison-start autosave, which its measured runs load.
+- Timed runs press keys only while the game's window has focus (never a terminal); jobs 306-317 were held until
+  the queue was idle and released after a daemon restart (`work/bench/release-held-1209.sh`).
 - run.sh: `LARP_DATA_DIR` from the caller; `vesper.exe` in a build folder without larp.exe, with its own cache,
   data and frame CSV under `work/vesper/` and `work/logs/`.
 - bench.py: the `timed` kind; pkill covers vesper.exe; before a launch of a build with meshemu-conv,
@@ -86,6 +91,7 @@ harness so the two are compared like for like. Vesper's results come from its `V
 | overpass | 11.4 | 11.8 | 11.6 | 11.7 |
 | underpass | 14.9 | 15.2 | 15.2 | 14.8 |
 
+All holds at the spots' coordinates (track) and on the spots (hold frames, run 285 checked by eye).
 No difference beyond run-to-run spread (up to 1 fps at street between two runs of one build): upstream's 85
 commits neither help nor hurt here. Every run started with no story save and held all four spots (track).
 Run 282 (merged, started with 281's autosave) is left out.
