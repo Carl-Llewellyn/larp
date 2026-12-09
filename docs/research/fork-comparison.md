@@ -112,10 +112,17 @@ autosave (the others with none): it holds the same spots, so it counts.
 - **Ours, merged:** the preload (run 286) is fine: 19,074 translations and 72,592 pipelines, all cached. Both
   route runs crashed. Run 288 held street, then at the teleport to towers the kernel logged 55
   `NVRM: Xid 13 ... TEX FORMAT` lines; 30 s later the title wrote to 0x0 (exit 5). Run 291 did the same as street
-  settled (65 Xid lines). Job 319 runs the pre-merge build on the same route, to tell whether the merge did this.
+  settled (65 Xid lines). The pre-merge build does the same (run 296: held street, 107 Xid 13 lines at the teleport to towers, exit 5): it is older than the merge.
 - **Pascal:** every launch exits with 3 (preload after 195 s, then each launch within ~10 s). A launch with
   `WINEDEBUG=+seh` (run 292) shows why: NVIDIA's driver (580.196.07) faults on a null read inside
   `vkCreateComputePipelines` while pascal makes a compute pipeline (`err:vulkan:vkCreateComputePipelines
   Exception 0xc0000005 in Unix call`). The pack is made for NVIDIA's Windows driver; on makwa it cannot be
   measured. Jobs 310-312 are held. meshemu's converter reads an Unreal Engine 4.26 pak (`pakchunk0-WindowsNoEditor`),
   which this title doesn't have: it converts nothing here, whatever the platform.
+
+### Pascal as published (c9ebe03, no plumbing), its own caches (runs 294-295)
+
+The shared cache was not the cause: on caches of its own pascal still exits with 3 (run 295, 51 s, 12 compile
+threads). Run 294 (6 threads while held, the launcher's setting) ran 22 min without a crash, at ~50 pipelines a
+minute with 58,391 to go; stopped by hand. Suspect: many compiles at once on NVIDIA's Linux driver (the pack's
+launcher says to use 2 threads if the first start crashes). Job 322: its precompile exactly as its launcher runs it.
