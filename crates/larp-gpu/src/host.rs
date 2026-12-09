@@ -2535,7 +2535,12 @@ pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
         Ok(host) => {
-            require_shader_caps(&host.device);
+            larp_shader::emit::set_host_nvidia(host.is_nvidia_by_name_or_vendor());
+            tracing::info!(
+                nvidia = host.is_nvidia_by_name_or_vendor(),
+                movrels_chain = larp_shader::emit::movrels_chain(),
+                "host device: translator forms for this host"
+            );
             require_ray_queries(&host.device);
             Some(host)
         }
@@ -2658,6 +2663,9 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
     )
 }
 
+// Not called here: this fork emulates mesh shaders and barycentrics
+// (GTX 1080 Ti), so it does not refuse hosts without them.
+#[allow(dead_code)]
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
@@ -3180,6 +3188,21 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // No barycentrics (the GTX 1080 Ti): pixel programs read ours, which an emulated mesh
+        // draw's vertex program writes (`larp_shader::emit::set_emulate_barycentrics`).
+        // `LARP_EMULATE_BARYCENTRICS=1` or `0` decides instead.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let has = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        let emulate = match std::env::var("LARP_EMULATE_BARYCENTRICS").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !has,
+        };
+        tracing::info!(barycentrics = has, emulated = emulate, "host device: barycentrics");
+        larp_shader::emit::set_emulate_barycentrics(emulate);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -3199,7 +3222,7 @@ fn create() -> windows::core::Result<Host> {
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Type: crate::allocators::copy_type(),
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -3405,6 +3428,16 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Counts the title's commands that may write memory or order work on the list
+    /// ([`HostList::end_mesh_runs`]): a run of single-record indirect mesh draws
+    /// (`crate::mesh_emu::Run`) holds only while it is unchanged.
+    mesh_runs: std::sync::atomic::AtomicU64,
+    /// The mesh emulation's arguments are in the indirect argument state for the open run
+    /// ([`HostList::hold_mesh_args`]): [`HostList::end_mesh_runs`] moves them back.
+    mesh_args_held: std::sync::atomic::AtomicBool,
+    /// The host list before this one, kept open while a run hoisted into it goes on
+    /// ([`HostList::hoist_into`]): its address, 0 for none.
+    mesh_pre: std::sync::atomic::AtomicUsize,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -7913,6 +7946,9 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                mesh_runs: std::sync::atomic::AtomicU64::new(0),
+                mesh_args_held: std::sync::atomic::AtomicBool::new(false),
+                mesh_pre: std::sync::atomic::AtomicUsize::new(0),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -12554,6 +12590,51 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.end_mesh_runs();
+    }
+
+    /// Ends the run of single-record indirect mesh draws open on the list, if any
+    /// (`crate::mesh_emu::Run`): a command of the title's that may write memory or order
+    /// work came between its draws.
+    pub(crate) fn end_mesh_runs(&self) {
+        self.mesh_runs.fetch_add(1, Ordering::Relaxed);
+        // a run hoisted into the list before: its end there, and that list closed
+        let pre = self.mesh_pre.swap(0, Ordering::Relaxed);
+        if pre != 0 {
+            // SAFETY: the list before, in its title list's earlier parts, which take no new
+            // part while a run is open (each command that cuts a list ends the run first).
+            let pre = unsafe { &*(pre as *const HostList) };
+            pre.end_mesh_runs();
+            pre.close();
+        }
+        if self.mesh_args_held.swap(false, Ordering::Relaxed) {
+            crate::mesh_emu::release_args(self);
+        }
+    }
+
+    /// The open run's dispatches go on in `pre`, the host list before this one, still open
+    /// (`crate::list` `split_for_mesh`); [`HostList::end_mesh_runs`] closes it.
+    pub(crate) fn hoist_into(&self, pre: &HostList) {
+        self.mesh_pre.store(std::ptr::from_ref(pre) as usize, Ordering::Relaxed);
+    }
+
+    /// The open host list before this one that the open run records its dispatches into.
+    pub(crate) fn mesh_pre(&self) -> Option<&HostList> {
+        let pre = self.mesh_pre.load(Ordering::Relaxed);
+        // SAFETY: as in `end_mesh_runs`: set only while the run is open.
+        (pre != 0).then(|| unsafe { &*(pre as *const HostList) })
+    }
+
+    /// The open run left the mesh emulation's arguments in the indirect argument state on the
+    /// list: [`HostList::end_mesh_runs`] records their move back to the common state, before
+    /// the command of the title's that ends the run.
+    pub(crate) fn hold_mesh_args(&self) {
+        self.mesh_args_held.store(true, Ordering::Relaxed);
+    }
+
+    /// What [`HostList::end_mesh_runs`] has counted on the list.
+    pub(crate) fn mesh_runs(&self) -> u64 {
+        self.mesh_runs.load(Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -17583,12 +17664,21 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`), and not an NVIDIA card
+    /// that DXVK's DXGI reports with AMD's vendor id under Wine.
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).is_some_and(|d| d.VendorId == 0x1002)
+            && !self.is_nvidia_by_name_or_vendor()
+    }
+
+    /// Whether the host GPU is NVIDIA's by its vendor id or its name: under Wine, DXVK's DXGI
+    /// reports an NVIDIA card with AMD's vendor id (0x1002) unless told otherwise, while the
+    /// description keeps the card's name.
+    pub(crate) fn is_nvidia_by_name_or_vendor(&self) -> bool {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).is_some_and(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            d.VendorId == 0x10de || String::from_utf16_lossy(&d.Description[..end]).to_ascii_uppercase().contains("NVIDIA")
+        })
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -19309,6 +19399,9 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            mesh_runs: std::sync::atomic::AtomicU64::new(0),
+            mesh_args_held: std::sync::atomic::AtomicBool::new(false),
+            mesh_pre: std::sync::atomic::AtomicUsize::new(0),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),

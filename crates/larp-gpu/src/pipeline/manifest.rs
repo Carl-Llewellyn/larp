@@ -48,7 +48,15 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 23] = [
+    "LARP_CLOCK_TRACE",
+    "LARP_CLOCK_TRACE_OUT",
+    "LARP_FIXED_CLOCK",
+    "LARP_MESH_RUNS",
+    "LARP_MESH_REGIONS",
+    "LARP_MESH_REGION_CHECK",
+    "LARP_MESH_HOIST",
+    "LARP_SHADER_HASH_MAP",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",

@@ -1002,8 +1002,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
-                // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
+                // the title's legacy UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
+                // The legacy UI size is the output's own (no interface target above the output),
+                // except for the ultrawide modes, whose interface keeps the 4K layout or the
+                // virtual HUD's size.
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
                     let active = if larp_gpu::hud_layout::virtual_hud() {
@@ -1011,7 +1014,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     } else {
                         None
                     };
-                    let legacy = legacy_ui_size(active);
+                    let legacy = legacy_ui_size(active, (w, h));
                     write(block, 0x63C, Kind::U32, f64::from(legacy.0));
                     write(block, 0x640, Kind::U32, f64::from(legacy.1));
                 }
@@ -1202,8 +1205,8 @@ pub unsafe fn asking(manager: usize) {
 /// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
 /// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
 /// use `(3840, 2160)` to match the patched UI memory pool.
-fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
-    active_virtual.unwrap_or((3840, 2160))
+fn legacy_ui_size(active_virtual: Option<(u32, u32)>, output: (u32, u32)) -> (u32, u32) {
+    active_virtual.unwrap_or(if matches!(output, (3440, 1440) | (5120, 1440)) { (3840, 2160) } else { output })
 }
 
 /// The calling thread, for the log.
@@ -1249,8 +1252,10 @@ mod tests {
 
     #[test]
     fn legacy_ui_size_only_uses_active_virtual_hud() {
-        assert_eq!(legacy_ui_size(None), (3840, 2160));
-        assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
+        assert_eq!(legacy_ui_size(None, (1920, 1080)), (1920, 1080));
+        assert_eq!(legacy_ui_size(None, (2560, 1440)), (2560, 1440));
+        assert_eq!(legacy_ui_size(None, (3440, 1440)), (3840, 2160));
+        assert_eq!(legacy_ui_size(Some((5160, 2160)), (3440, 1440)), (5160, 2160));
     }
 
     /// The hold writes only when the title's value differs from what was

@@ -109,8 +109,10 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+mod mesh_emu;
 mod made;
 mod own_bits;
+mod bary_gs;
 mod rect;
 mod sampler;
 mod shader;
@@ -122,11 +124,15 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshMode, MeshOutput, unpack_vertex_shader};
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{
+    EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, host_uses_wave32, set_emulate_barycentrics, set_host_max_wave,
+};
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -291,6 +297,9 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// A mesh program translated by [`translate_mesh_emulated`]: the `cs_6_6` it became
+    /// writes its vertices and primitives in this layout ([`mesh_emu`]).
+    pub mesh_emu: Option<MeshEmu>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -350,6 +359,82 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`], with a mesh program made a `cs_6_6` that writes its vertices and primitives
+/// to a buffer ([`mesh_emu`], [`HostShader::mesh_emu`]) for hosts without mesh shaders; the
+/// host draws them with [`unpack_vertex_shader`]. Programs of other stages translate as by
+/// [`translate`].
+pub fn translate_mesh_emulated(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_emulation(|| translate(container))
+}
+
+/// Whether the mesh vertex mode takes `hash`'s first-lane reads as the lane's own value where
+/// the lowering's analyses cannot show every lane holds it: every program with
+/// `LARP_MESH_VS_READS=all`, else those listed (one 16-digit hex hash a line) in the file
+/// `LARP_MESH_VS_LIST` names. The console's compiler reads one lane only of values it treats as
+/// uniform, so this is wrong only for a deliberate broadcast in the program. A list is made
+/// offline, e.g. of the programs meshemu-conv's analysis (`divergent_wave_reads`) proves uniform.
+pub fn mesh_vs_reads_uniform(hash: u64) -> bool {
+    static RULE: std::sync::OnceLock<(bool, std::collections::HashSet<u64>)> = std::sync::OnceLock::new();
+    let (all, list) = RULE.get_or_init(|| {
+        let all = std::env::var("LARP_MESH_VS_READS").is_ok_and(|v| v.trim() == "all");
+        let list = std::env::var_os("LARP_MESH_VS_LIST")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect())
+            .unwrap_or_default();
+        (all, list)
+    });
+    *all || list.contains(&hash)
+}
+
+/// [`translate_mesh_emulated`] writing only index words and per-primitive values: the
+/// vertices are the vertex program's ([`translate_mesh_vertex`]). Same buffer layout
+/// ([`HostShader::mesh_emu`]); the vertex records are left unwritten.
+pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_emulation(|| lower::with_mesh_index_only(|| translate(container)))
+}
+
+/// The mesh program of `container` as the `vs_6_6` of its emulated draw, in place of
+/// [`unpack_vertex_shader`]: `SV_VertexID` names the group, primitive and corner as there; the
+/// corner's vertex comes from the index word [`translate_mesh_index_only`]'s compute step
+/// wrote at `t0` (`emu`'s layout), and the program runs as that vertex's thread, its vertex
+/// written straight to the outputs `ps_dxil` reads. Per-primitive values are read from the
+/// buffer. The group base is `b0` and an indirect draw's slot map `t1` (both in
+/// `mesh_emu::MESH_EMU_SPACE`). Refused (use the unpack program) where the program needs
+/// other lanes, barriers or shared memory, writes memory, or an input reads another corner.
+pub fn translate_mesh_vertex(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
+    let shader = lower::with_mesh_emulation(|| lower::with_mesh_vertex(plan, || translate(container)))?;
+    same_mesh_layout(shader, emu)
+}
+
+/// [`translate_mesh_vertex`] drawn indexed: `SV_VertexID` is `group * max_vertices + vertex`
+/// (the index buffer [`translate_mesh_index_only`]'s compute step writes at `u1` in
+/// `mesh_emu::MESH_EMU_SPACE`), so each vertex runs once and the hardware reuses it across the
+/// triangles that share it. Refused where an output the pixel program reads is per primitive or
+/// per corner (barycentric weights): those need the corner, which only the plain vertex mode has.
+pub fn translate_mesh_vertex_indexed(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
+    if plan.iter().any(|o| {
+        matches!(o.src, mesh_emu::OutputSource::Prim { .. } | mesh_emu::OutputSource::Weights | mesh_emu::OutputSource::Corner { .. })
+    }) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode, indexed: an output per primitive or corner" });
+    }
+    let shader = lower::with_mesh_vertex_indexed(|| {
+        lower::with_mesh_emulation(|| lower::with_mesh_vertex(plan, || translate(container)))
+    })?;
+    same_mesh_layout(shader, emu)
+}
+
+/// `shader` if its mesh layout is `emu`'s (the compute step's): the same program, the same layout.
+fn same_mesh_layout(shader: HostShader, emu: &MeshEmu) -> Result<HostShader, ShaderError> {
+    // the same program, so the same layout as the compute step's
+    match &shader.mesh_emu {
+        Some(m) if m.max_vertices == emu.max_vertices && m.max_primitives == emu.max_primitives
+            && m.vertex_dwords == emu.vertex_dwords && m.prim_dwords == emu.prim_dwords => Ok(shader),
+        _ => Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode: a layout other than the compute step's" }),
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -391,6 +476,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        mesh_emu: None,
     })
 }
 
@@ -561,6 +647,31 @@ fn emit_forms(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    // With `LARP_LANE_PAIRS=1` ([`lane_pairs_everywhere`]): any console wave64 compute program
+    // on a host of 32-lane waves whose default form has its two host waves meet or exchange
+    // through group memory is taken first as [`lane_pairs`], two console lanes to a host
+    // thread, where that form translates: no meetings and no exchange.
+    let exchanges = match &original {
+        Ok((h, wave)) => *wave == Some(64) || h.lds_meetings[0] > 0,
+        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
+        Err(_) => false,
+    };
+    if exchanges && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() && lane_pairs_everywhere() {
+        let paired = lane_pairs(c, native, p);
+        if std::env::var_os("LARP_LANE_PAIRS_WHY").is_some() {
+            let why = match &paired {
+                Ok((_, Some(64))) => "lane pairs still need 64 lanes".to_string(),
+                Ok(_) => "taken as lane pairs".to_string(),
+                Err(e) => format!("lane pairs refused: {e}"),
+            };
+            eprintln!("LANE-PAIRS {:016x}: {why}", by_hash::hash(c));
+        }
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| shader);
+        }
+    } else if std::env::var_os("LARP_LANE_PAIRS_WHY").is_some() && native.stage == HwStage::Cs && native.wave64 {
+        eprintln!("LANE-PAIRS {:016x}: not tried (exchanges {exchanges}, host wave32 {})", by_hash::hash(c), host_uses_wave32());
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -932,9 +1043,39 @@ fn corner_index_mask() -> u32 {
     }
 }
 
-/// A console wave64 compute program for a host of 32-lane waves, exact and without a group
-/// barrier in its body: the program as the console runs it, each host thread running two
-/// console lanes.
+/// Whether the host is a discrete NVIDIA GPU ([`set_host_nvidia`]).
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called once the host device is made: whether it is a discrete NVIDIA GPU.
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `v_movrels_b32` reads lower as the linear compare-and-select chain instead of the
+/// binary select tree: on NVIDIA hosts, whose compiler under vkd3d-proton faults in
+/// `vkCreateComputePipelines` on some programs' trees (an access violation in winevulkan's
+/// Unix call; the process ends with exit 3). `LARP_MOVRELS_CHAIN=1` or `0` decides on any
+/// host. Part of the shader cache's key.
+pub fn movrels_chain() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_MOVRELS_CHAIN").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether every console wave64 compute program that would have its two host waves meet or
+/// exchange through group memory on a 32-lane host is tried as [`lane_pairs`] first
+/// (`LARP_LANE_PAIRS=1`; part of the shader cache's key).
+pub fn lane_pairs_everywhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LANE_PAIRS").is_some_and(|v| v == "1"))
+}
+
+/// A console wave64 compute program for a host of 32-lane waves, exact: the program as the
+/// console runs it, each host thread running two console lanes.
 ///
 /// Every branch on a lane mask is taken by the whole wave ([`structure::structure_wide`]
 /// with all of them), so the lanes of a wave stay together from the first instruction to the
@@ -944,9 +1085,9 @@ fn corner_index_mask() -> u32 {
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves that uses no group memory (the console waves of
-/// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// For a thread group of whole console waves (each a host wave of the group's `threads / 2`
+/// host threads); group memory and group barriers as the pairing's notes say
+/// (`bitcode::pairs`).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1049,6 +1190,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        emulate_mesh: native.stage == HwStage::Ms && lower::mesh_emulated(),
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
@@ -1078,6 +1220,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        mesh_emu: l.mesh_emu,
     };
     Ok((shader, wave_size))
 }

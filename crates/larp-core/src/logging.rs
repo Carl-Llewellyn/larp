@@ -72,6 +72,8 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
+                // `LARP_LOG_THREADS=1`: each line names its thread (which worker made what).
+                .with_thread_names(std::env::var_os("LARP_LOG_THREADS").is_some_and(|v| v == "1"))
                 .with_writer(std::io::stderr),
         )
         .try_init();

@@ -120,6 +120,12 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
+/// How many kinds the report lists (`LARP_CARD_TIMES_TOP`, default forty).
+fn top() -> usize {
+    static TOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TOP.get_or_init(|| std::env::var("LARP_CARD_TIMES_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+}
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 pub(crate) fn times() -> bool {
@@ -1028,7 +1034,7 @@ pub(crate) fn report() {
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(top()).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();

@@ -84,6 +84,14 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// The thread that last began a frame (its wait for the origin event ended), 0 before any.
+static ORIGIN_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The thread that last began a frame: the title's frame loop (`LARP_CLOCK_TRACE`).
+pub fn origin_thread() -> u32 {
+    ORIGIN_THREAD.load(Ordering::Relaxed)
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -165,6 +173,8 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // SAFETY: no arguments.
+        ORIGIN_THREAD.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();

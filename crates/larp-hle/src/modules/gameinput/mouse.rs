@@ -1958,6 +1958,58 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// Pad recording (`LARP_INPUT_RECORD`, `super::record`): raw motion and wheel
+/// gathered while it is on, taken once a poll.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+static REC_DX: AtomicI32 = AtomicI32::new(0);
+static REC_DY: AtomicI32 = AtomicI32::new(0);
+static REC_WHEEL: AtomicI32 = AtomicI32::new(0);
+
+pub(super) fn set_recording(on: bool) {
+    RECORDING.store(on, Ordering::Relaxed);
+}
+
+/// Motion (dx, dy) and wheel gathered since the last call, and the mouse
+/// buttons held now (`MB_` bits).
+pub(super) fn take_recorded() -> (i32, i32, i32, u32) {
+    (
+        REC_DX.swap(0, Ordering::Relaxed),
+        REC_DY.swap(0, Ordering::Relaxed),
+        REC_WHEEL.swap(0, Ordering::Relaxed),
+        MOUSE_BUTTONS.load(Ordering::Relaxed),
+    )
+}
+
+/// Raw mouse motion, as `WM_INPUT` gives it while the mouse is captured:
+/// for the right stick's look, the vehicle camera's note, and the direct
+/// camera (LARP_MOUSE_CAMERA=direct; nothing otherwise). A replay
+/// (`LARP_INPUT_SCRIPT` `mouse`) comes in here too.
+pub(super) fn inject_motion(dx: i32, dy: i32) {
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
+/// A replay's wheel turn (signed, after inversion).
+pub(super) fn inject_wheel(delta: i32) {
+    WHEEL_ACCUM.fetch_add(delta, Ordering::Relaxed);
+}
+
+/// A replay's mouse buttons held (`MB_` bits).
+pub(super) fn inject_buttons(mask: u32) {
+    MOUSE_BUTTONS.store(mask, Ordering::Relaxed);
+}
+
+/// A replay's capture state (the flag alone: no window is clipped).
+pub(super) fn inject_capture(on: bool) {
+    CAPTURED.store(on, Ordering::Relaxed);
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
@@ -2772,6 +2824,9 @@ pub fn handle_window_message(
                     i32::from(delta)
                 };
                 WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                if RECORDING.load(Ordering::Relaxed) {
+                    REC_WHEEL.fetch_add(signed, Ordering::Relaxed);
+                }
             }
             false
         }
@@ -2839,14 +2894,10 @@ pub fn handle_window_message(
             }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
-                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
+                inject_motion(dx, dy);
+                if RECORDING.load(Ordering::Relaxed) {
+                    REC_DX.fetch_add(dx, Ordering::Relaxed);
+                    REC_DY.fetch_add(dy, Ordering::Relaxed);
                 }
             }
             false

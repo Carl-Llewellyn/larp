@@ -1173,6 +1173,42 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// A few bytes of the title's code and what they become, the same length.
+#[derive(Debug, Clone, Copy)]
+pub struct BytePatch {
+    /// Offset in the image.
+    pub rva: usize,
+    /// The bytes there in the build.
+    pub old: &'static [u8],
+    /// What they become.
+    pub new: &'static [u8],
+}
+
+/// The title's own lighting without ray tracing (`LARP_RT_FALLBACK`,
+/// `apps/larp` `hooks.rs` `rt_fallback`).
+///
+/// `rt_tlas_present_q(slot)` answers whether the top-level structure of
+/// `slot` is there and built: its context's slot table holds one, and that
+/// structure is ready (`rt_tlas_ready_q`). About 40 functions ask it before
+/// they bind the structure or dispatch a ray pass, among them the four that
+/// bind the screen probes' trace (`CS_ScreenProbes_TraceRays_*`); each keeps
+/// its pass's dispatch inside the `if`, so with "no" the ray passes are not
+/// dispatched at all and the title takes its branch without them. Found in
+/// crashbashash/VIctory-proton (ScarLight #356) and
+/// LloydNicholson/VIctory-Linux 5fbfbaa (GPL-3.0-or-later); checked in the
+/// Hex-Rays decompile of this build.
+#[derive(Debug, Clone, Copy)]
+pub struct RtFallback {
+    /// `rt_tlas_present_q`'s entry made `xor eax, eax; ret`.
+    pub tlas_absent: BytePatch,
+    /// The six places (two command-list kinds each) that call
+    /// `XboxBvhBuilder.dll`'s build, rehydrate and copy, each made to take
+    /// its own early return for a count of zero (`test r, r` becomes
+    /// `xor r, r`). Only with [`Self::tlas_absent`]: with structures that
+    /// were never built and rays still traced, the rays would read garbage.
+    pub bvh_work: &'static [BytePatch],
+}
+
 /// The audio mixer's lock leak, and the title's mode without an audio
 /// output (`apps/larp` `hooks.rs` `audio_mix_unlock`).
 ///
@@ -1248,6 +1284,12 @@ impl AudioMixUnlock {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Focus {
+    pub packed: usize,
+    pub scale: usize,
+}
+
 /// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
 /// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
 /// with the selected `IMMDevice*`.
@@ -1301,6 +1343,12 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    /// Where the world's focus is, as the title keeps it for its streaming
+    /// and many other readers (`world_focus_position_q`, a leaf with
+    /// hundreds of callers): `packed`, 16 bytes (four f32 lanes whose high
+    /// words, taken as i16, are also a coarse part) and `scale`, four f32.
+    /// The position is lane i: `f32(lane i) + i16(word 6 + i % 2) * scale[i]`.
+    pub focus: Option<Focus>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1365,6 +1413,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub rt_fallback: Option<RtFallback>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1382,6 +1431,26 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    rt_fallback: Some(RtFallback {
+        tlas_absent: BytePatch {
+            rva: 0x4FD_8550,
+            // mov edx, ecx; mov rcx, [rip + 0x354f86f]; test rcx, rcx
+            old: &[0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x6F, 0xF8, 0x54, 0x03, 0x48, 0x85, 0xC9],
+            // xor eax, eax; ret (the rest stays, unreached)
+            new: &[0x31, 0xC0, 0xC3, 0x8B, 0x0D, 0x6F, 0xF8, 0x54, 0x03, 0x48, 0x85, 0xC9],
+        },
+        bvh_work: &[
+            // Builds: test esi, esi; je
+            BytePatch { rva: 0x0FE_4E7D, old: &[0x85, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0], new: &[0x31, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0] },
+            BytePatch { rva: 0x249_013D, old: &[0x85, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0], new: &[0x31, 0xF6, 0x0F, 0x84, 0xFB, 0x06, 0, 0] },
+            // Rehydrations: test edi, edi; je
+            BytePatch { rva: 0x0EA_6C7F, old: &[0x85, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0], new: &[0x31, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0] },
+            BytePatch { rva: 0x249_0A3F, old: &[0x85, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0], new: &[0x31, 0xFF, 0x0F, 0x84, 0x40, 0x02, 0, 0] },
+            // Copies: test r9d, r9d; je
+            BytePatch { rva: 0x0BD_96B0, old: &[0x45, 0x85, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0], new: &[0x45, 0x31, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0] },
+            BytePatch { rva: 0x249_0900, old: &[0x45, 0x85, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0], new: &[0x45, 0x31, 0xC9, 0x0F, 0x84, 0xF4, 0, 0, 0] },
+        ],
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -1560,6 +1629,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
         rip_relative: &[7],
     }),
+    focus: Some(Focus { packed: 0xA02_CF70, scale: 0x615_9C90 }),
     render_phases: Some(RenderPhases {
         // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
         // [rcx+8]`); a third and a jump follow.

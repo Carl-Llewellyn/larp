@@ -88,6 +88,9 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// Per slot, the shape of the last view made there ([`shape_of`]): what a default null takes
+    /// ([`HostHeap::null_default`]) once that view has ended.
+    shape: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -545,6 +548,7 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
+            shape: (0..count as usize).map(|_| std::sync::atomic::AtomicU8::new(SHAPE_UNKNOWN)).collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -1260,12 +1264,26 @@ impl HostHeap {
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
             }
             None => {
-                null_view(self.cpu(index));
+                self.null_default(index);
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
             }
         }
         self.keep(index, None);
+    }
+
+    /// Makes slot `index` a null view when its view is not known any more: of the shape of the last view made
+    /// there (`LARP_NULL_SHAPE`, on unless 0), else the null 2D view.
+    fn null_default(&self, index: u32) {
+        let shape = self
+            .shape
+            .get(index as usize)
+            .map_or(SHAPE_UNKNOWN, |s| s.load(std::sync::atomic::Ordering::Relaxed));
+        note_default_null(shape);
+        if crate::perf_flags::null_shape() && null_shaped(shape, self.cpu(index)) {
+            return;
+        }
+        null_view(self.cpu(index));
     }
 
     /// The title slots that hold buffer views.
@@ -1426,7 +1444,7 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.cpu(index));
+            self.null_default(index);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1953,6 +1971,11 @@ impl HostHeap {
             } else {
                 make(&view, self.cpu(index))
             };
+            if !self.sampler {
+                if let Some(s) = self.shape.get(index as usize) {
+                    s.store(shape_of(&view), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
@@ -4111,6 +4134,67 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
+/// [`shape_of`]: no view made yet, or one a default null cannot copy.
+const SHAPE_UNKNOWN: u8 = 0;
+/// [`shape_of`]: a shader view of a buffer (D3D12_SRV_DIMENSION_BUFFER).
+const SHAPE_BUFFER_SRV: u8 = 1;
+/// [`shape_of`]: an unordered view (a default null, a shader view, does not fit it either).
+const SHAPE_UAV: u8 = 0x40;
+/// D3D12_SRV_DIMENSION_TEXTURE2D: what the default null is.
+const SHAPE_TEXTURE2D: u8 = 4;
+
+/// The shape a null of `view` has: [`SHAPE_BUFFER_SRV`], a shader view's texture dimension (2..=10, the title's
+/// D3D12_SRV_DIMENSION), [`SHAPE_UAV`], or [`SHAPE_UNKNOWN`].
+fn shape_of(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let texture = |d: u32| if (2..=10).contains(&d) { d as u8 } else { SHAPE_UNKNOWN };
+    match view {
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => SHAPE_BUFFER_SRV,
+        View::Placed(false, resource, _) if resource[0] == 1 => SHAPE_BUFFER_SRV,
+        View::Shader(_, Some(desc)) => texture(desc[1]),
+        View::Placed(false, _, desc) => texture(desc[1]),
+        View::Unordered(..) | View::Placed(true, ..) => SHAPE_UAV,
+        _ => SHAPE_UNKNOWN,
+    }
+}
+
+/// Makes the null of `shape` at `at`; false for a shape it has no null for ([`SHAPE_UNKNOWN`], [`SHAPE_UAV`]).
+fn null_shaped(shape: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    match shape {
+        SHAPE_BUFFER_SRV => null_buffer_view(at),
+        2..=10 => {
+            let mut words = [0u32; 10];
+            words[1] = u32::from(shape);
+            null_like(&words, at);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Counts default nulls, and those whose slot last held a view of another shape than the null 2D view (logged at
+/// each power of two): with `LARP_NULL_SHAPE=0` these are the mismatches.
+fn note_default_null(shape: u8) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static OTHER: AtomicU64 = AtomicU64::new(0);
+    let all = ALL.fetch_add(1, Relaxed) + 1;
+    if shape == SHAPE_UNKNOWN || shape == SHAPE_TEXTURE2D {
+        return;
+    }
+    let other = OTHER.fetch_add(1, Relaxed) + 1;
+    if other.is_power_of_two() {
+        tracing::info!(
+            shape,
+            other,
+            all,
+            shaped = crate::perf_flags::null_shape(),
+            "descriptors: a default null for a slot whose last view was not 2D (shape: 1 buffer, 2-10 the SRV \
+             dimension, 64 unordered)"
+        );
+    }
+}
+
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = null_buffer_view_desc();
