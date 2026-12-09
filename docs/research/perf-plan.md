@@ -158,3 +158,22 @@ every spot (screenshots). Frame time moved by more than the change can explain (
 two route runs of one build are needed to know the run-to-run spread before small changes are judged.
 
 Per-spot CPU split, any run: `tools/bench/cpusplit.py work/profiles/tracy-run<N>-<spot> ...`
+
+### Correction, and the cause found: tables rebuilt at every split (78de72f, run 269)
+
+Run 263 above is void: a cargo build of a PR worktree ran through it (notes in bench.db). A clean repeat of its build
+(run 268) is within 4% of run 262 at every spot, so 4675d91 changed nothing and route runs are repeatable when the
+machine is quiet. A diagnostics run of it (267, `safecopy` step lines) put the hoist's added steps in one source:
+fills for constant views in descriptor tables, 24,000-43,000 a frame (6.5-11.5 MB). A table stands only in its own
+part of the title's list and host list, and each split changed both, so every table was rebuilt after every split.
+78de72f keeps the part across a split and lets a table built in either list of a split stand in both.
+
+| spot (ms) | frame 268 | frame 269 | GPU 268 | GPU 269 | gap 268 | gap 269 | steps/list |
+|---|---|---|---|---|---|---|---|
+| street | 95.4 | 89.1 | 78.3 | 76.8 | 17.5 | 12.5 | 27 -> 0.9 us |
+| towers | 101.0 | 66.3 | 58.1 | 56.5 | 43.2 | 10.1 | 31 -> 1.0 us |
+| overpass | 129.6 | 95.9 | 86.5 | 81.3 | 44.6 | 14.8 | 37 -> 1.0 us |
+
+Copies are back to 0.2-0.3 MB a frame. Frames match 268 at each spot (screenshots). The underpass hold of 268 and 269
+is not of the underpass: the story pulls the player back to the prison at about game frame 5300 (route track,
+`trackcheck.py`; bench.py now names such spots in the run's end reason).
