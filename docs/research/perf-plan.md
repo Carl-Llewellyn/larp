@@ -9,7 +9,7 @@ see memory `profiling-know-game-state`.
 Read this section, then the "Copy queue" section at the end. Everything between is history, oldest first.
 
 **Setup.** kermode drives makwa over ssh. Repo: makwa `~/git/larp/src`. Base for all new work: branch `perf/v131-merge` (ours + upstream
-v1.3.1-linux-rc.3, a14bda4f); branch from it. Bench:
+v1.3.1-linux-rc.3, 59c797fa); branch from it. Bench:
 `tools/bench/bench.py enqueue route ...`, results in `~/git/larp/work/bench/bench.db`. Standard route: the
 `spots` route, "option A" (`work/bench/spots-busy30.txt`, `LARP_ROUTE_SETTLE=4`, holds of 30 s on the game's clock),
 `LARP_RT_FALLBACK=1 LARP_MESH_HOIST=1`. Builds are kept per change as `work/bin-<profile>.<name>`
@@ -52,7 +52,11 @@ graphics idle 8-16.
 302-317: `docs/research/fork-comparison.md`, results with `tools/bench/analysis/fork_compare.py`. Every bench run
 now starts from the prison-start autosave, other story saves moved out (bench.py `clear_saves`).
 
-**v1.3.1 merge (2026-12-09, evening):** upstream `v1.3.1-linux-rc.3` merged as a14bda4f on `perf/v131-merge`,
+**Commit ids:** this branch was rewritten on 2026-12-09 to drop AI co-author lines before its first push; ids
+quoted below that date are the old ones: `work/v131-strip-commit-map.txt` maps old to new (old branch kept locally
+as `backup/v131-merge-before-strip`).
+
+**v1.3.1 merge (2026-12-09, evening):** upstream `v1.3.1-linux-rc.3` merged as 59c797fa on `perf/v131-merge`,
 now the base. Against `release.merge1209`, A B A B (runs 308-311, all four spots held, no translations, every
 pipeline from its blob): street 12.3/13.1 vs 12.3/12.1, towers 17.9/17.4 vs 17.7/16.2, overpass 11.5/11.5 vs
 11.6/11.3, underpass 14.9/14.8 vs 15.4/14.8 fps: a tie. Its main fix (#4650, the fps collapse on cards under
