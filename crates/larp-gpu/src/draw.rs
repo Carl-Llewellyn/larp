@@ -4489,6 +4489,7 @@ impl State {
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            self.clear_dropped_rt_uavs(list);
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
@@ -4546,6 +4547,184 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Zeroes Texture2D UAV outputs of a dropped RT compute pass (one whose
+    /// host PSO was refused, e.g. `0x80070057` on GPUs without DXR 1.1) so
+    /// downstream temporal reflection/GI denoisers read zeros instead of stale
+    /// alias-pool garbage. Strictly skips buffers and depth textures.
+    fn clear_dropped_rt_uavs(&mut self, list: &HostList) {
+        use crate::descriptor::host::{ClearUavKind, texture2d_uav_for_clear};
+        if !clear_dropped_rt_enabled() {
+            return;
+        }
+        let Some(shader) = crate::pipeline::dropped_rt_compute(self.pipeline as This) else {
+            return;
+        };
+        let Some(t) = shader.translated() else {
+            return;
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+
+        let mut targets = Vec::new();
+        let mut seen = Vec::new();
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav)
+        {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(view) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let Some((texture, uav_desc, format, kind)) = texture2d_uav_for_clear(&view) else {
+                continue;
+            };
+            let Some(heap) = self.heap_of(handle) else {
+                continue;
+            };
+            if heap.samplers() {
+                continue;
+            }
+            let (Some(host_heap), Some(index)) = (heap.host(), heap.index(handle)) else {
+                continue;
+            };
+            if index >= host_heap.count() {
+                continue;
+            }
+            if host_heap.mirror(index, handle, true).is_none() {
+                continue;
+            }
+            let key = (texture.as_raw() as usize, index);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            targets.push((
+                texture,
+                uav_desc,
+                format,
+                kind,
+                host_heap.gpu_handle(index),
+                host_heap.heap.clone(),
+            ));
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
+        if self.host_heaps != self.heaps {
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n = 0usize;
+            for &h in &self.heaps {
+                if h != 0
+                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                {
+                    list.keep(&host_heap.heap);
+                    if n < heaps.len() {
+                        heaps[n] = Some(host_heap.heap.clone());
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                return;
+            }
+            // SAFETY: an open list and live shader-visible descriptor heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+
+        thread_local! {
+            static CLEAR_UAV_CPU_HEAP: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let needed = targets.len() as u32;
+        CLEAR_UAV_CPU_HEAP.with(|cell| {
+            let mut heap_slot = cell.borrow_mut();
+            if heap_slot.as_ref().is_none_or(|(_, cap)| *cap < needed) {
+                let capacity = needed.max(16);
+                // SAFETY: plain non-shader-visible CBV_SRV_UAV descriptor heap creation.
+                let made = unsafe {
+                    host.device
+                        .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: capacity,
+                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                            NodeMask: 0,
+                        })
+                };
+                let Ok(made) = made else {
+                    return;
+                };
+                *heap_slot = Some((made, capacity));
+            }
+            let Some((cpu_heap, _)) = heap_slot.as_ref() else {
+                return;
+            };
+            // SAFETY: plain queries on live heap and device.
+            let (start, step) = unsafe {
+                (
+                    cpu_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                        as usize,
+                )
+            };
+            for (i, (texture, uav_desc, format, kind, gpu_handle, shader_heap)) in
+                targets.iter().enumerate()
+            {
+                list.keep(texture);
+                list.keep(shader_heap);
+                let cpu_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start + i * step,
+                };
+                // SAFETY: `cpu_handle` is in a non-shader-visible CBV_SRV_UAV heap,
+                // `gpu_handle` is in the bound shader-visible CBV_SRV_UAV heap, and
+                // `texture` is a live single-sample Texture2D with ALLOW_UNORDERED_ACCESS.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        texture,
+                        None::<&ID3D12Resource>,
+                        uav_desc.as_ref().map(std::ptr::from_ref),
+                        cpu_handle,
+                    );
+                    match kind {
+                        ClearUavKind::Float => {
+                            list.list.ClearUnorderedAccessViewFloat(
+                                *gpu_handle,
+                                cpu_handle,
+                                texture,
+                                &[0.0; 4],
+                                &[],
+                            );
+                        }
+                        ClearUavKind::Uint => {
+                            list.list.ClearUnorderedAccessViewUint(
+                                *gpu_handle,
+                                cpu_handle,
+                                texture,
+                                &[0; 4],
+                                &[],
+                            );
+                        }
+                    }
+                }
+                // Log once per (shader hash, dimensions, format) for play.log verification.
+                // SAFETY: a plain query on a live resource.
+                let desc = unsafe { texture.GetDesc() };
+                note_cleared_dropped_rt(&shader.hash, desc.Width, desc.Height, format.0, *kind);
+            }
+        });
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7478,6 +7657,9 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            if kind == DISPATCH {
+                self.clear_dropped_rt_uavs(list);
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -8991,6 +9173,84 @@ mod picks_tests {
 
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
+        );
+    }
+}
+
+/// Whether Texture2D UAV outputs of dropped RT compute passes are cleared to
+/// zero (`LARP_CLEAR_DROPPED_RT`). Defaults to ON when the host lacks DXR 1.1
+/// (`RaytracingTier < 1.1`), OFF elsewhere; `0`/`off`/`false` disables for A/B.
+fn clear_dropped_rt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let missing_dxr_1_1 = crate::host::host().is_some_and(|h| {
+            crate::host::raytracing_tier(&h.device).unwrap_or(0)
+                < windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_TIER_1_1.0
+        });
+        let on = clear_dropped_rt_for(
+            missing_dxr_1_1,
+            std::env::var("LARP_CLEAR_DROPPED_RT").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                default = missing_dxr_1_1,
+                "dropped RT compute: Texture2D UAV outputs will be cleared to zero (LARP_CLEAR_DROPPED_RT)"
+            );
+        }
+        on
+    })
+}
+
+fn clear_dropped_rt_for(missing_dxr_1_1: bool, override_val: Option<&str>) -> bool {
+    match override_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => missing_dxr_1_1,
+    }
+}
+
+fn note_cleared_dropped_rt(
+    shader: &str,
+    width: u64,
+    height: u32,
+    format: i32,
+    kind: crate::descriptor::host::ClearUavKind,
+) {
+    static LOGGED: std::sync::Mutex<Option<std::collections::HashSet<(String, u64, u32, i32)>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if set.len() < 64 && set.insert((shader.to_owned(), width, height, format)) {
+        tracing::info!(
+            shader,
+            width,
+            height,
+            dxgi_format = format,
+            ?kind,
+            "dropped RT compute: cleared Texture2D UAV to zero (first hit)"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clear_dropped_rt_policy_table() {
+    for (missing_dxr, override_val, expected) in [
+        (false, None, false),
+        (true, None, true),
+        (false, Some(""), false),
+        (true, Some(""), true),
+        (false, Some("1"), true),
+        (false, Some("true"), true),
+        (false, Some("ON"), true),
+        (true, Some("0"), false),
+        (true, Some("false"), false),
+        (true, Some("OFF"), false),
+    ] {
+        assert_eq!(
+            clear_dropped_rt_for(missing_dxr, override_val),
+            expected,
+            "missing_dxr={missing_dxr} override={override_val:?}"
         );
     }
 }

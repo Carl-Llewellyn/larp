@@ -721,6 +721,29 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// For a title compute pipeline whose host PSO was not built (e.g. refused
+/// with `0x80070057` on a GPU without DXR 1.1), returns its compute shader
+/// when the translated shader binds an RTAS (`SLOT_RTAS`).
+pub(crate) fn dropped_rt_compute<'a>(this: This) -> Option<&'a Shader> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder || p.shaders.len() != 1 {
+        return None;
+    }
+    let shader = p.shaders.first()?;
+    if shader.stage != "compute" {
+        return None;
+    }
+    let t = shader.translated()?;
+    t.host
+        .root_srvs
+        .iter()
+        .any(|&slot| larp_shader::emit::sites::is_rtas_slot(slot))
+        .then_some(shader.as_ref())
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask

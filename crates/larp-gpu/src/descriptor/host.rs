@@ -2274,6 +2274,108 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+/// How [`texture2d_uav_for_clear`] clears a Texture2D UAV to zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClearUavKind {
+    Float,
+    Uint,
+}
+
+fn clear_uav_kind(format: DXGI_FORMAT) -> Option<ClearUavKind> {
+    match format {
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R11G11B10_FLOAT
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM => Some(ClearUavKind::Float),
+        DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R10G10B10A2_UINT
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8_UINT => Some(ClearUavKind::Uint),
+        _ => None,
+    }
+}
+
+/// If `view` is a `View::Unordered` of a non-depth, single-sample
+/// `D3D12_RESOURCE_DIMENSION_TEXTURE2D` with `ALLOW_UNORDERED_ACCESS` and a
+/// clearable color/radiance format, returns the host texture, resolved UAV
+/// description (matching [`make`]), effective format, and clear kind.
+/// Never matches buffers or depth twins.
+pub(crate) fn texture2d_uav_for_clear(
+    view: &View,
+) -> Option<(
+    ID3D12Resource,
+    Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    DXGI_FORMAT,
+    ClearUavKind,
+)> {
+    let View::Unordered(resource, _counter, desc) = view else {
+        return None;
+    };
+    let resource = *resource as crate::object::This;
+    if crate::resource::depth_and_unordered(resource)
+        || crate::resource::twin_resource(resource).is_some()
+        || crate::resource::twin_plane_resource(resource).is_some()
+    {
+        return None;
+    }
+    let texture = crate::resource::host_resource(resource)?;
+    // SAFETY: a plain query on a live resource.
+    let tex_desc = unsafe { texture.GetDesc() };
+    if tex_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !tex_desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        || tex_desc.SampleDesc.Count > 1
+    {
+        return None;
+    }
+    let mut uav = desc.as_ref().map(uav_desc);
+    if let Some(d) = &uav
+        && !matches!(
+            d.ViewDimension,
+            D3D12_UAV_DIMENSION_TEXTURE2D | D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+        )
+    {
+        return None;
+    }
+    if !fits(texture, uav.as_mut().map(|d| &mut d.Format), true, &[]) {
+        return None;
+    }
+    if let Some(d) = &uav
+        && !in_texture(texture, &view_words(d), 2, true)
+    {
+        return None;
+    }
+    let format = uav
+        .as_ref()
+        .map(|d| d.Format)
+        .filter(|f| f.0 != 0)
+        .unwrap_or(tex_desc.Format);
+    let kind = clear_uav_kind(format)?;
+    Some((texture.clone(), uav, format, kind))
+}
+
 /// A buffer view of title memory at `address` on its host copy: the first
 /// element moves by the copy's offset.
 /// Bytes per element of a buffer view.
