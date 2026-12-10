@@ -5507,6 +5507,8 @@ impl State {
         if x == 0 {
             return true;
         }
+        self.mesh_run = None;
+        list.end_mesh_runs();
         let Some(b) = crate::mesh_emu::buffers() else { return false };
         let cap = if e.ib_param.is_some() {
             b.indexed_group_cap(e.emu.group_bytes(), e.emu.max_primitives)

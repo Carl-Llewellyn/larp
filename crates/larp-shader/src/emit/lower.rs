@@ -2417,6 +2417,34 @@ pub(super) fn heap_first_lane_for(
     }
 }
 
+/// Whether pixel shaders keep the console's own bounded waterfall loop instead
+/// of collapsing `offset_at` loops into `createHandleFromHeap(..., nonUniformIndex=true)`:
+/// on by default on Windows AMD GPUs without native barycentrics (RDNA 1 / RX 5000,
+/// where `amdxc64.dll`'s WQM waterfall loop for `nonUniform=true` implicit-LOD
+/// `dx.op.sample` / `sampleBias` hangs with `0x887A0006` / `PAGE FAULT: NONE`),
+/// off elsewhere, and overrideable via `LARP_PS_KEEP_WATERFALL=0|1`.
+pub fn ps_keep_waterfall_enabled() -> bool {
+    ps_keep_waterfall_for(
+        host_is_amd(),
+        super::on_wine(),
+        barycentrics_emulated(),
+        std::env::var("LARP_PS_KEEP_WATERFALL").ok().as_deref(),
+    )
+}
+
+pub(super) fn ps_keep_waterfall_for(
+    is_amd: bool,
+    on_wine: bool,
+    emulated_bary: bool,
+    override_val: Option<&str>,
+) -> bool {
+    match override_val.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_amd && !on_wine && emulated_bary,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -14140,12 +14168,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -14158,32 +14186,41 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
         if barycentrics_emulated() {
-            // Corner 0 is the element itself (constant: the provoking vertex's); corners 1 and
-            // 2 are constant copies of ours the vertex program fills with those corners' values.
-            let at = if k == 0 {
-                Some(id)
-            } else {
-                let e = &self.s.inputs[id];
-                let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
-                let index = e.index;
-                match self.s.inputs.iter().position(|o| o.kind == 0 && o.name == name && o.index == index) {
-                    Some(at) => Some(at),
-                    None => self.emulated_row().map(|row| {
-                        let copy = SigElement { name, interp: 1, row: Some(row), usage: 0, ..self.s.inputs[id].clone() };
-                        self.s.inputs.push(copy);
-                        self.s.inputs.len() - 1
-                    }),
+            // Every corner, 0 included, is a constant copy of ours that the geometry/unpack
+            // stage fills with that corner's value, so no corner depends on how the element
+            // itself is interpolated or on which vertex is the provoking one.
+            let e = &self.s.inputs[id];
+            let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
+            let index = e.index;
+            let same = |o: &SigElement| o.kind == 0 && o.name == name && o.index == index;
+            let at = match self.s.inputs.iter().position(same) {
+                Some(at) => at,
+                None => {
+                    let row = self
+                        .emulated_row()
+                        .ok_or("no input row left for an emulated corner")?;
+                    let copy = SigElement {
+                        name,
+                        interp: 1,
+                        row: Some(row),
+                        usage: 0,
+                        ..self.s.inputs[id].clone()
+                    };
+                    self.s.inputs.push(copy);
+                    self.s.inputs.len() - 1
                 }
             };
-            let Some(at) = at else {
-                // No row left: zero (a pipeline that draws, if wrongly).
-                return self.s.m.f32(0);
-            };
+            // `load_any_input` gives every component type as an i32: a float's bits, an
+            // integer, or a bit widened. As a float, as the native path reads them.
             return match self.load_any_input(at, col) {
-                Val::I32(x) => self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32),
-                _ => self.s.m.f32(0),
+                Val::I32(x) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32)),
+                Val::Bit(x) => {
+                    let z = self.s.m.cast(self.s.entry, Cast::ZExt, x, self.s.t.i32);
+                    Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, z, self.s.t.f32))
+                }
+                Val::Missing(why) => Err(why),
             };
         }
         let e = &mut self.s.inputs[id];
@@ -14210,11 +14247,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

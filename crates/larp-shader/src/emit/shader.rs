@@ -855,13 +855,25 @@ impl Shader {
         props: (u32, u32),
         first_lane: bool,
     ) -> V {
+        // On Windows RDNA 1 (`LARP_PS_KEEP_WATERFALL`), `resource.rs` keeps the
+        // console's own bounded waterfall loops for pixel shaders. As a safety
+        // net, any residual non-uniform texture/sampler heap handle in a pixel
+        // shader is scalarized to lane 0 (`nonuniform=false`) so amdxc64 never
+        // emits a WQM waterfall loop on implicit-LOD sampling. Raw buffers
+        // (`props.0 & 0xFF == 11`, e.g. size_view_handle) stay untouched.
+        let is_raw_buffer = !sampler && (props.0 & 0xFF) == 11;
+        let forced_uniform = super::lower::ps_keep_waterfall_enabled()
+            && self.pixel
+            && nonuniform
+            && !is_raw_buffer;
+        let nonuniform = nonuniform && !forced_uniform;
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the
         // handle load scalar and prevents out-of-bounds view-heap page faults.
         // Limited to pixel shaders so compute shaders keep per-lane values intact
         // (iceboerg00/larp-amd `5d7f95f`).
-        let index = if first_lane
+        let index = if (first_lane || forced_uniform)
             && self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))

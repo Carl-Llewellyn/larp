@@ -88,6 +88,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::single_return())]);
         // And whether pixel programs read barycentrics from inputs of ours.
         hash.update(&[u8::from(larp_shader::emit::barycentrics_emulated())]);
+        hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled())]);
         hash.update(&[u8::from(larp_shader::emit::lane_pairs_everywhere())]);
         hash.update(&[u8::from(larp_shader::emit::movrels_chain())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());

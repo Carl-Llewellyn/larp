@@ -103,7 +103,7 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
             .flatten()
             .and_then(|rest| {
                 let (k, name) = rest.split_once('_')?;
-                let k: usize = k.parse().ok().filter(|k| (1..=2).contains(k))?;
+                let k: usize = k.parse().ok().filter(|k| (0..=2).contains(k))?;
                 Some((k, SigElement { name: name.into(), ..pi.clone() }))
             });
         let (src, interp) = if pi.kind == 0 && pi.name == super::lower::EMULATED_BARYCENTRICS {
