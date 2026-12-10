@@ -16,7 +16,9 @@ use larp_shader::{ResourceType, RootType, UsedResource};
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -392,6 +394,10 @@ pub(crate) struct State {
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
+    /// True while an emulated mesh draw left `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST` on the
+    /// active graphics host list; cleared on title topology sets, list replays, or lazily before
+    /// the next non-mesh draw.
+    emulated_topology: bool,
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -2405,6 +2411,68 @@ mod constant_span_tests {
             }
         }
     }
+
+    #[test]
+    fn emulated_topology_skips_redundant_sets_and_restores_lazily() {
+        const LINELIST: u32 = 2;
+        const TRIANGLELIST: u32 = 4;
+        let rectangles = super::RECTANGLES;
+
+        // No title topology yet: first emulated draw emits TRIANGLELIST, subsequent ones skip,
+        // and leaving emulated draws emits nothing because the title set none.
+        let mut s = State::default();
+        assert!(s.need_emulated_topology());
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), None);
+        assert_eq!(s.restore_title_topology(), None);
+
+        // Title already set TRIANGLELIST (or a console topology mapped to TRIANGLELIST):
+        // emulated draws emit nothing and leaving emits nothing.
+        assert!(s.cache_topology(TRIANGLELIST));
+        assert!(!s.need_emulated_topology());
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), None);
+
+        assert!(s.cache_topology(rectangles));
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), None);
+
+        // Title set LINELIST: first emulated draw switches to TRIANGLELIST, next skips,
+        // and the next non-mesh draw restores LINELIST lazily.
+        assert!(s.cache_topology(LINELIST));
+        assert!(s.need_emulated_topology());
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), Some(LINELIST));
+        assert_eq!(s.restore_title_topology(), None);
+
+        // If the title re-sets LINELIST explicitly after an emulated draw (same value as before),
+        // cache_topology must still emit LINELIST because the list currently has TRIANGLELIST.
+        assert!(s.need_emulated_topology());
+        assert!(s.cache_topology(LINELIST));
+        assert_eq!(s.restore_title_topology(), None);
+
+        // If the title sets TRIANGLELIST explicitly after an emulated draw, the list already has
+        // TRIANGLELIST so cache_topology suppresses the redundant call.
+        assert!(s.need_emulated_topology());
+        assert!(!s.cache_topology(TRIANGLELIST));
+        assert_eq!(s.restore_title_topology(), None);
+    }
+
+    #[test]
+    fn hoisted_emulated_region_updates_only_region_dword() {
+        let mut state = State::default();
+        let table_at = 0x07ff_f800u32;
+        state.bind_root_if_changed(false, 10, || {});
+        state.bind_root_if_changed(true, 20, || {});
+        // First draw in a hoisted run sends all 4 dwords on both compute and graphics roots.
+        assert_eq!(state.sent.update_constants(true, 3, &[0, 3, table_at, 0]), 0..4);
+        assert_eq!(state.sent.update_constants(false, 2, &[0, 3, table_at, 0]), 0..4);
+        // Next slot on the same pipelines only changes word 1 (region).
+        state.bind_root_if_changed(true, 20, || panic!("compute root rebound"));
+        state.bind_root_if_changed(false, 10, || panic!("graphics root rebound"));
+        assert_eq!(state.sent.update_constants(true, 3, &[0, 4, table_at, 0]), 1..2);
+        assert_eq!(state.sent.update_constants(false, 2, &[0, 4, table_at, 0]), 1..2);
+    }
 }
 
 macro_rules! once {
@@ -2499,6 +2567,7 @@ impl State {
             targets_noted,
             topology,
             topology_set,
+            emulated_topology,
             target_handles,
             depth_handle,
             targets_set,
@@ -2564,6 +2633,7 @@ impl State {
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
+        *emulated_topology = false;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -2666,12 +2736,41 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     fn cache_topology(&mut self, topology: u32) -> bool {
+        if self.emulated_topology {
+            self.emulated_topology = false;
+            self.topology = topology;
+            self.topology_set = true;
+            return host_topology(topology) != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32;
+        }
         if self.topology_set && self.topology == topology {
             return false;
         }
         self.topology = topology;
         self.topology_set = true;
         true
+    }
+
+    /// Marks the active graphics host list as using `TRIANGLELIST` for an emulated mesh draw,
+    /// returning true only when the host list does not already have `TRIANGLELIST` bound.
+    fn need_emulated_topology(&mut self) -> bool {
+        if self.emulated_topology {
+            return false;
+        }
+        self.emulated_topology = true;
+        !(self.topology_set
+            && host_topology(self.topology) == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32)
+    }
+
+    /// Leaves emulated mesh topology state before a non-mesh draw, returning the title topology
+    /// to re-emit if it maps to something other than `TRIANGLELIST`.
+    fn restore_title_topology(&mut self) -> Option<u32> {
+        if !self.emulated_topology {
+            return None;
+        }
+        self.emulated_topology = false;
+        (self.topology_set
+            && host_topology(self.topology) != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32)
+            .then_some(self.topology)
     }
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
@@ -3170,6 +3269,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.emulated_topology = false;
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
@@ -3373,6 +3473,11 @@ impl State {
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
+        }
+        if !mesh
+            && let Some(topology) = self.restore_title_topology()
+        {
+            emit_topology(list, topology);
         }
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
@@ -5605,19 +5710,19 @@ impl State {
         if !bound {
             return false;
         }
+        let words = [base, region, b.table_at(), 0];
         // SAFETY: an open list with the compute pipeline's root signature; our buffers live as
-        // long as the process.
+        // long as the process, and the emulation's parameters lie after the mesh stage's.
         unsafe {
-            list.list.SetComputeRootUnorderedAccessView(e.uav_param, b.output_gpu);
+            self.sent.set(list, true, e.uav_param, Arg::Uav, b.output_gpu);
             if let Some(param) = e.base_param {
-                let words = [base, region, b.table_at(), 0];
-                list.list.SetComputeRoot32BitConstants(param, 4, words.as_ptr().cast(), 0);
+                self.sent.constants(list, true, param, &words);
             }
             if let Some(param) = e.map_param {
-                list.list.SetComputeRootShaderResourceView(param, b.slot_map_gpu);
+                self.sent.set(list, true, param, Arg::Srv, b.slot_map_gpu);
             }
             if let Some(param) = e.ib_param {
-                list.list.SetComputeRootUnorderedAccessView(param, b.ib_gpu);
+                self.sent.set(list, true, param, Arg::Uav, b.ib_gpu);
             }
         }
         true
@@ -5638,18 +5743,21 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
-        // SAFETY: an open list with the draw's root signature.
+        let words = [base, region, b.table_at(), 0];
+        // SAFETY: an open list with the draw's root signature; our buffers live as long as the
+        // process, and the emulation's parameters lie after the pixel stage's.
         unsafe {
-            list.list.SetGraphicsRootShaderResourceView(e.draw_srv_param, b.output_gpu);
+            self.sent.set(list, false, e.draw_srv_param, Arg::Srv, b.output_gpu);
             // the mesh vertex mode: the vertex program reads the group as the compute step does
             if let Some(param) = e.draw_base_param {
-                let words = [base, region, b.table_at(), 0];
-                list.list.SetGraphicsRoot32BitConstants(param, 4, words.as_ptr().cast(), 0);
+                self.sent.constants(list, false, param, &words);
             }
             if let Some(param) = e.draw_map_param {
-                list.list.SetGraphicsRootShaderResourceView(param, b.slot_map_gpu);
+                self.sent.set(list, false, param, Arg::Srv, b.slot_map_gpu);
             }
-            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if self.need_emulated_topology() {
+                list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
             if e.indexed {
                 list.list.IASetIndexBuffer(Some(&b.ib_view()));
             }
@@ -5679,16 +5787,6 @@ impl State {
         if let Some(b) = crate::mesh_emu::buffers() {
             b.output_to_uav(pre);
             b.before_draw(list);
-        }
-    }
-
-    /// After an emulated mesh dispatch: the next bind sets its root signature and pipeline
-    /// again, and the title's topology is the list's again.
-    fn emulated_done(&mut self, list: &HostList) {
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        if self.topology_set {
-            self.set_topology(list, self.topology);
         }
     }
 
@@ -5745,7 +5843,6 @@ impl State {
             }
             base += chunk;
         }
-        self.emulated_done(list);
         ran
     }
 
@@ -5849,17 +5946,19 @@ impl State {
                 if ran {
                     // SAFETY: an open list with the compute step bound; our arguments.
                     unsafe { pre.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
-                    self.use_list(list);
+                } else {
+                    why("mesh emulation: the compute step could not be bound");
+                }
+                // Always switch bind caches back to `list`, even when the compute bind failed.
+                self.use_list(list);
+                if ran {
                     ran = self.emulated_draw(list, p, e, b, 0, slot + 1);
                     if ran {
                         let draw_at = at + if e.indexed { crate::mesh_emu::DRAW_INDEXED_ARGS_AT } else { crate::mesh_emu::DRAW_ARGS_AT };
                         // SAFETY: an open list with the draw step bound; our arguments.
                         unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
                     }
-                } else {
-                    why("mesh emulation: the compute step could not be bound");
                 }
-                self.emulated_done(list);
                 if ran {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                 }
@@ -5889,7 +5988,6 @@ impl State {
             } else {
                 why("mesh emulation: the compute step could not be bound");
             }
-            self.emulated_done(list);
             if ran {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             }
@@ -5925,7 +6023,6 @@ impl State {
             why("mesh emulation: the compute step could not be bound");
         }
         b.after_indirect(list);
-        self.emulated_done(list);
         if ran {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -8526,15 +8623,20 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
-fn emit_topology(list: &HostList, topology: u32) {
-    let host = match topology {
-        RECTANGLES => 4,
-        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-            once!(topology, "topology: a console topology is drawn as a triangle list");
-            4
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32
         }
         t => t,
-    };
+    }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    if matches!(topology, TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP) {
+        once!(topology, "topology: a console topology is drawn as a triangle list");
+    }
+    let host = host_topology(topology);
     // SAFETY: an open list.
     unsafe {
         list.list
