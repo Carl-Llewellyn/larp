@@ -302,9 +302,9 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         None
     };
 
-    // The records of the triangle's corners 1 and 2, where an input of ours reads them.
-    let mut corners = [None, None];
-    for k in 1..=2u32 {
+    // The records of the triangle's corners 0, 1 and 2, where an input of ours reads them.
+    let mut corners = [None, None, None];
+    for k in 0..=2u32 {
         if !plan.iter().any(|o| matches!(o.src, OutputSource::Corner { k: c, .. } if c == k)) {
             continue;
         }
@@ -320,7 +320,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         let v_rel = s.m.bin(draw_bb, Bin::Mul, v_idx, v_stride);
         let v_off_base = s.m.i32(emu.vertex_offset_bytes());
         let v_off = s.m.bin(draw_bb, Bin::Add, v_off_base, v_rel);
-        corners[k as usize - 1] = Some(s.m.bin(draw_bb, Bin::Add, group_base, v_off));
+        corners[k as usize] = Some(s.m.bin(draw_bb, Bin::Add, group_base, v_off));
     }
 
     let zero_f = s.m.f32(0);
@@ -343,7 +343,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         let (base, dword_offset, avail_cols) = match out.src {
             OutputSource::Weights => unreachable!(),
             OutputSource::Corner { k, dword_offset, avail_cols } => {
-                (corners[k as usize - 1].expect("corner base"), dword_offset, avail_cols)
+                (corners[k as usize].expect("corner base"), dword_offset, avail_cols)
             }
             OutputSource::Vertex {
                 dword_offset,
@@ -463,7 +463,7 @@ fn build_output_plan(
                     .strip_prefix(super::lower::EMULATED_CORNER)
                     .and_then(|rest| {
                         let (k, name) = rest.split_once('_')?;
-                        let k: u32 = k.parse().ok().filter(|k| (1..=2).contains(k))?;
+                        let k: u32 = k.parse().ok().filter(|k| (0..=2).contains(k))?;
                         Some((k, SigElement { name: name.into(), ..pi.clone() }))
                     });
                 let src = if pi.name == super::lower::EMULATED_BARYCENTRICS {
@@ -922,6 +922,125 @@ mod timing {
         println!("translate timing: {ok} translated, {failed} refused, {:.2?} in all", start.elapsed());
         for (d, name) in times.iter().take(10) {
             println!("  {d:>10.2?} {name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::super::bitcode::{Attr, Bin, Term};
+    use super::super::container::SigElement;
+    use super::super::shader::Shader;
+    use super::{MeshEmu, MeshOutput, OutputSource, build_output_plan, unpack_vertex_shader};
+    use crate::dxbc::{Container, FourCC};
+
+    fn sig_elem(name: &str, kind: u8, interp: u8, row: u32, cols: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        }
+    }
+
+    fn pixel_with_corners() -> Vec<u8> {
+        let inputs = vec![
+            sig_elem("SV_Position", 3, 4, 0, 4),
+            sig_elem("TEXCOORD", 0, 2, 1, 4),
+            sig_elem(super::super::lower::EMULATED_BARYCENTRICS, 0, 2, 2, 3),
+            sig_elem(&format!("{}0_TEXCOORD", super::super::lower::EMULATED_CORNER), 0, 1, 3, 4),
+            sig_elem(&format!("{}1_TEXCOORD", super::super::lower::EMULATED_CORNER), 0, 1, 4, 4),
+            sig_elem(&format!("{}2_TEXCOORD", super::super::lower::EMULATED_CORNER), 0, 1, 5, 4),
+        ];
+        let mut s = Shader::new(true);
+        s.outputs = vec![SigElement { interp: 0, ..sig_elem("SV_Target", 16, 0, 0, 4) }];
+        let count = inputs.len();
+        s.inputs = inputs;
+        let b = s.entry;
+        let mut sum = s.m.f32(0);
+        for id in 0..count {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), s.m.undef(s.t.i32)];
+            let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            sum = s.m.bin(b, Bin::Add, sum, v);
+        }
+        for c in 0..4u8 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), sum];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    fn sample_emu() -> MeshEmu {
+        MeshEmu {
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            vertex_dwords: 8,
+            prim_dwords: 0,
+            reads_group_id: false,
+            vertex_outputs: vec![
+                MeshOutput {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 4,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    dword_offset: 0,
+                },
+                MeshOutput {
+                    name: "TEXCOORD".into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(1),
+                    col: 0,
+                    cols: 4,
+                    dword_offset: 4,
+                },
+            ],
+            prim_outputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unpack_vertex_shader_maps_and_validates_corners_0_1_and_2() {
+        let emu = sample_emu();
+        let ps = pixel_with_corners();
+
+        let plan = build_output_plan(&emu, Some(&ps)).expect("output plan");
+        for k in 0..=2u32 {
+            let wanted = format!("{}{k}_TEXCOORD", super::super::lower::EMULATED_CORNER);
+            let entry = plan.iter().find(|o| o.sig.name == wanted).expect("corner output in plan");
+            assert_eq!(entry.sig.interp, 1, "corner {k} must be constant");
+            assert_eq!(entry.sig.cols, 4);
+            assert!(
+                matches!(entry.src, OutputSource::Corner { k: c, dword_offset: 4, avail_cols: 4 } if c == k),
+                "corner {k} mapped to wrong source"
+            );
+        }
+
+        let mut vs = unpack_vertex_shader(&emu, Some(&ps)).expect("unpack vertex shader");
+        let c = Container::parse(&vs).expect("DXIL container");
+        let osg = super::super::signature(c.part(FourCC::OSG1).expect("OSG1").data).expect("OSG1 sig");
+        for k in 0..=2u32 {
+            let wanted = format!("{}{k}_TEXCOORD", super::super::lower::EMULATED_CORNER);
+            assert!(osg.iter().any(|o| o.name == wanted && o.cols == 4), "OSG1 missing {wanted}");
+        }
+
+        let path = super::super::validator::Validator::default_path();
+        if let Ok(mut v) = super::super::validator::Validator::load(path.as_deref()) {
+            v.validate(&mut vs).expect("unpack vertex shader DXIL validation failed");
         }
     }
 }
