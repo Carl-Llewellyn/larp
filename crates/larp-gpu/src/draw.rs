@@ -3551,6 +3551,10 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        if list.heaps_left() {
+            self.host_heaps = [0; 2];
+            self.host_roots = [0; 2];
+        }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
@@ -4620,6 +4624,10 @@ impl State {
 
         if list.pass_state_left() {
             self.set_again(list);
+        }
+        if list.heaps_left() {
+            self.host_heaps = [0; 2];
+            self.host_roots = [0; 2];
         }
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];

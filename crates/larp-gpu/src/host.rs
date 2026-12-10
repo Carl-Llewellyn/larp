@@ -4159,6 +4159,9 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// Whether an internal UAV clear switched the list's descriptor heaps
+    /// (`HostList::note_heaps_left`); safe on both Direct and Compute lists.
+    heaps_state: std::sync::atomic::AtomicBool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -8739,6 +8742,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                heaps_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -12980,6 +12984,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.heaps_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -13282,6 +13287,19 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// Marks that an internal pass (e.g. UAV clear) bound its own descriptor
+    /// heap on this list, so the next draw/dispatch re-binds the title's heaps
+    /// and root signatures without touching graphics-only OM state.
+    pub(crate) fn note_heaps_left(&self) {
+        self.heaps_state.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether an internal pass changed this list's descriptor heaps since the
+    /// last draw or dispatch ([`HostList::note_heaps_left`]).
+    pub(crate) fn heaps_left(&self) -> bool {
+        self.heaps_state.load(Ordering::Relaxed) && self.heaps_state.swap(false, Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
@@ -20512,6 +20530,7 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            heaps_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
@@ -20681,12 +20700,21 @@ mod fault_address_tests {
 
     #[test]
     fn mesh_args_held_transfers_ownership_on_split() {
-        let pre = fake_host_list().0;
-        let next = fake_host_list().0;
+        let pre = super::pix_test_support::mock_host_list().0;
+        let next = super::pix_test_support::mock_host_list().0;
         pre.hold_mesh_args();
         assert!(pre.take_mesh_args_held());
         assert!(!pre.take_mesh_args_held());
         next.hold_mesh_args();
         assert!(next.take_mesh_args_held());
+    }
+
+    #[test]
+    fn heaps_left_marks_and_clears_once() {
+        let list = super::pix_test_support::mock_host_list().0;
+        assert!(!list.heaps_left());
+        list.note_heaps_left();
+        assert!(list.heaps_left());
+        assert!(!list.heaps_left());
     }
 }
