@@ -1122,15 +1122,34 @@ struct ZeroEntry {
     method: ClearMethod,
 }
 
-/// Whether the extended alias-pool clear (`LARP_ALIAS_CLEAR_UAV`) is enabled:
-/// extends `#4307` from direct-queue typed RTV `UNDEFINED + DISCARD -> READ`
-/// clears to also cover `-> UNORDERED_ACCESS`, non-depth `TYPELESS` formats,
-/// pure `ALLOW_UNORDERED_ACCESS` textures, and Compute-queue UAV clears.
-/// Default ON when `share_pool()` is active and the host lacks DXR 1.1 or
-/// `LARP_RT_FALLBACK` is enabled; `0`/`off`/`false` disables for A/B.
-fn alias_clear_uav_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasClearMode {
+    /// Baseline `#4307` only (direct typed RTV `UNDEFINED + DISCARD -> READ`).
+    Off,
+    /// Default extended mode: clears large (`>= 256x128`) multi-channel color
+    /// `TEXTURE2D` targets (`R11G11B10_FLOAT`, `R16G16B16A16_*`, `R8G8B8A8_*`,
+    /// `R10G10B10A2_*`, `R32G32B32A32_*`, `B8G8R8A8_*`) on `-> READ` and
+    /// `-> UNORDERED_ACCESS` (RTV, pure UAV, typeless, Compute queue), while
+    /// skipping tiny luminance/exposure pyramids (`1x1`..`140x78`), 1/2-channel
+    /// or integer stats textures (`R32_UINT`, `R32_FLOAT`, `R16_FLOAT`, ...),
+    /// and `TEXTURE3D` volumes.
+    Color2D,
+    /// Like `Color2D`, but only extends `-> READ` (not `-> UNORDERED_ACCESS`).
+    ReadOnly,
+    /// Broad mode for A/B debugging (all non-depth clearable formats & sizes).
+    All,
+}
+
+const MIN_EXTENDED_CLEAR_WIDTH: u64 = 256;
+const MIN_EXTENDED_CLEAR_HEIGHT: u32 = 128;
+
+/// Mode for extended alias-pool discard clearing (`LARP_ALIAS_CLEAR_UAV`).
+/// Default `Color2D` when `share_pool()` is active and the host lacks DXR 1.1
+/// or `LARP_RT_FALLBACK` is enabled; `0`/`off`/`false` disables, `read` limits
+/// to `-> READ`, `all` enables broad clearing for A/B.
+fn alias_clear_uav_mode() -> AliasClearMode {
+    static MODE: std::sync::OnceLock<AliasClearMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
         let share_pool = crate::cardmem::share_pool();
         let missing_dxr = crate::host::host().is_some_and(|h| {
             crate::host::raytracing_tier(&h.device).unwrap_or(0)
@@ -1142,21 +1161,22 @@ fn alias_clear_uav_enabled() -> bool {
                 let s = v.trim();
                 !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false")
             });
-        let on = alias_clear_uav_for(
+        let mode = alias_clear_uav_for(
             share_pool,
             missing_dxr,
             rt_fallback,
             std::env::var("LARP_ALIAS_CLEAR_UAV").ok().as_deref(),
         );
-        if on {
+        if mode != AliasClearMode::Off {
             tracing::info!(
+                ?mode,
                 share_pool,
                 missing_dxr,
                 rt_fallback,
                 "alias pool clear: extended UAV/typeless discard clearing enabled (LARP_ALIAS_CLEAR_UAV)"
             );
         }
-        on
+        mode
     })
 }
 
@@ -1165,12 +1185,31 @@ fn alias_clear_uav_for(
     missing_dxr: bool,
     rt_fallback: bool,
     override_val: Option<&str>,
-) -> bool {
+) -> AliasClearMode {
     match override_val.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
-        _ => share_pool && (missing_dxr || rt_fallback),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            AliasClearMode::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("read") => AliasClearMode::ReadOnly,
+        Some(v) if v.eq_ignore_ascii_case("all") => AliasClearMode::All,
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("color") =>
+        {
+            AliasClearMode::Color2D
+        }
+        _ if share_pool && (missing_dxr || rt_fallback) => AliasClearMode::Color2D,
+        _ => AliasClearMode::Off,
     }
+}
+
+/// Multi-channel HDR/color formats used by reflection/color targets; excludes
+/// single/2-channel luminance/exposure formats and integer histogram/counter
+/// formats (`R32_UINT`, `R32_FLOAT`, `R16_FLOAT`, `R16G16_FLOAT`, etc.).
+fn is_color_reflection_format(format: u32) -> bool {
+    matches!(format, 1 | 2 | 9 | 10 | 11 | 23 | 24 | 26 | 27 | 28 | 29 | 87 | 90 | 91)
 }
 
 /// Whether `layout` is an unordered-access layout (generic, direct-queue, or
@@ -1253,8 +1292,10 @@ fn plan_zero_desc(
     barrier_flags: u32,
     direct: bool,
     compute: bool,
-    extended: bool,
+    mode: AliasClearMode,
     dimension: u32,
+    width: u64,
+    height: u32,
     resource_flags: u32,
     sample_count: u32,
     format: u32,
@@ -1265,7 +1306,8 @@ fn plan_zero_desc(
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
     let to_read = discarded_into_read(layout, barrier_flags);
-    let to_uav = extended && layout[0] == LAYOUT_UNDEFINED && barrier_flags & 1 != 0 && is_uav_layout(layout[1]);
+    let allow_uav_target = matches!(mode, AliasClearMode::Color2D | AliasClearMode::All);
+    let to_uav = allow_uav_target && layout[0] == LAYOUT_UNDEFINED && barrier_flags & 1 != 0 && is_uav_layout(layout[1]);
     if !to_read && !to_uav {
         return Err(None);
     }
@@ -1283,14 +1325,39 @@ fn plan_zero_desc(
     let has_rtv = resource_flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32 != 0;
     let has_uav = resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32 != 0;
 
+    // Baseline `#4307`: direct-queue typed RTV discarded straight into a read layout.
+    if direct && has_rtv && to_read {
+        if let Some((fmt, _)) = resolve_clear_format(format, false, false) {
+            return Ok(ClearMethod::Rtv(fmt));
+        }
+    }
+    if mode == AliasClearMode::Off {
+        if typeless(format) {
+            return Err(Some("typeless_disabled"));
+        }
+        return Err(Some("unsupported_format_or_queue"));
+    }
+    // Narrowed Color2D / ReadOnly scope: only large multi-channel color Texture2D targets
+    // (protects tiny auto-exposure/luminance pyramids, 1/2-channel/integer histograms, and 3D volumes).
+    if matches!(mode, AliasClearMode::Color2D | AliasClearMode::ReadOnly) {
+        if dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 {
+            return Err(Some("filtered_non_2d"));
+        }
+        if width < MIN_EXTENDED_CLEAR_WIDTH || height < MIN_EXTENDED_CLEAR_HEIGHT {
+            return Err(Some("filtered_small_dim"));
+        }
+        if !is_color_reflection_format(format) {
+            return Err(Some("filtered_non_color_format"));
+        }
+    }
     // Prefer RTV clear on Direct lists (no descriptor heap switch, lowest cost).
     if direct && has_rtv {
-        if let Some((fmt, _)) = resolve_clear_format(format, extended, false) {
+        if let Some((fmt, _)) = resolve_clear_format(format, true, false) {
             return Ok(ClearMethod::Rtv(fmt));
         }
     }
     // Extended path: fall back to UAV clear for pure-UAV textures or Compute lists.
-    if extended && (direct || compute) && has_uav {
+    if (direct || compute) && has_uav {
         if let Some((fmt, kind)) = resolve_clear_format(format, true, true) {
             return Ok(ClearMethod::Uav(fmt, kind));
         }
@@ -1302,18 +1369,17 @@ fn plan_zero_desc(
     if !has_rtv && !has_uav {
         return Err(Some("no_rtv_or_uav_flag"));
     }
-    if typeless(format) && !extended {
-        return Err(Some("typeless_disabled"));
-    }
     Err(Some("unsupported_format_or_queue"))
 }
 
 /// Whether title entry `r` on host texture `texture` should be cleared to zero
 /// before entering its target layout, and how (`RTV` vs `UAV`).
 fn plan_zero(r: &TextureRecord, texture: &ID3D12Resource, direct: bool, compute: bool) -> Option<ClearMethod> {
-    let extended = alias_clear_uav_enabled();
+    let mode = alias_clear_uav_mode();
+    let extended = mode != AliasClearMode::Off;
     let to_read = discarded_into_read(r.layout, r.flags);
-    let to_uav = extended && r.layout[0] == LAYOUT_UNDEFINED && r.flags & 1 != 0 && is_uav_layout(r.layout[1]);
+    let allow_uav_target = matches!(mode, AliasClearMode::Color2D | AliasClearMode::All);
+    let to_uav = allow_uav_target && r.layout[0] == LAYOUT_UNDEFINED && r.flags & 1 != 0 && is_uav_layout(r.layout[1]);
     if !to_read && !to_uav {
         return None;
     }
@@ -1327,8 +1393,10 @@ fn plan_zero(r: &TextureRecord, texture: &ID3D12Resource, direct: bool, compute:
         r.flags,
         direct,
         compute,
-        extended,
+        mode,
         desc.Dimension.0 as u32,
+        desc.Width,
+        desc.Height,
         desc.Flags.0 as u32,
         desc.SampleDesc.Count,
         desc.Format.0 as u32,
@@ -2337,21 +2405,24 @@ mod tests {
     #[test]
     fn alias_clear_uav_switch_policy_table() {
         for (share_pool, missing_dxr, rt_fallback, override_val, expected) in [
-            (false, false, false, None, false),
-            (false, true, false, None, false),
-            (false, false, true, None, false),
-            (true, false, false, None, false),
-            (true, true, false, None, true),
-            (true, false, true, None, true),
-            (true, true, true, None, true),
-            (true, true, true, Some("0"), false),
-            (true, true, true, Some("off"), false),
-            (true, true, true, Some("false"), false),
-            (false, false, false, Some("1"), true),
-            (false, false, false, Some("on"), true),
-            (false, false, false, Some("true"), true),
-            (true, true, false, Some(""), true),
-            (false, false, false, Some("invalid"), false),
+            (false, false, false, None, AliasClearMode::Off),
+            (false, true, false, None, AliasClearMode::Off),
+            (false, false, true, None, AliasClearMode::Off),
+            (true, false, false, None, AliasClearMode::Off),
+            (true, true, false, None, AliasClearMode::Color2D),
+            (true, false, true, None, AliasClearMode::Color2D),
+            (true, true, true, None, AliasClearMode::Color2D),
+            (true, true, true, Some("0"), AliasClearMode::Off),
+            (true, true, true, Some("off"), AliasClearMode::Off),
+            (true, true, true, Some("false"), AliasClearMode::Off),
+            (false, false, false, Some("1"), AliasClearMode::Color2D),
+            (false, false, false, Some("on"), AliasClearMode::Color2D),
+            (false, false, false, Some("true"), AliasClearMode::Color2D),
+            (false, false, false, Some("color"), AliasClearMode::Color2D),
+            (false, false, false, Some("read"), AliasClearMode::ReadOnly),
+            (false, false, false, Some("all"), AliasClearMode::All),
+            (true, true, false, Some(""), AliasClearMode::Color2D),
+            (false, false, false, Some("invalid"), AliasClearMode::Off),
         ] {
             assert_eq!(
                 alias_clear_uav_for(share_pool, missing_dxr, rt_fallback, override_val),
@@ -2399,75 +2470,103 @@ mod tests {
     fn plan_zero_desc_covers_rtv_uav_typeless_and_compute_safely() {
         use windows::Win32::Graphics::Direct3D12::*;
         let tex2d = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32;
+        let tex3d = D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32;
         let buf = D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
         let rtv = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
         let dsv = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
         let u = LAYOUT_UNDEFINED;
 
-        // Baseline (#4307, extended=false): Direct typed RTV -> READ clears via RTV;
+        // Baseline (#4307, Off): Direct typed RTV -> READ clears via RTV;
         // -> UAV, typeless, pure UAV, and Compute queue do not.
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, false, tex2d, rtv, 1, 26),
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, AliasClearMode::Off, tex2d, 1920, 1080, rtv, 1, 26),
             Ok(ClearMethod::Rtv(26))
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, false, tex2d, rtv | uav, 1, 26),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Off, tex2d, 960, 540, rtv | uav, 1, 26),
             Err(None)
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, false, tex2d, rtv, 1, 9),
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, AliasClearMode::Off, tex2d, 960, 540, rtv, 1, 9),
             Err(Some("typeless_disabled"))
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, false, true, false, tex2d, uav, 1, 26),
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, false, true, AliasClearMode::Off, tex2d, 960, 540, uav, 1, 26),
             Err(Some("unsupported_format_or_queue"))
         );
 
-        // Extended (LARP_ALIAS_CLEAR_UAV=1):
-        // Direct RTV+UAV -> UNORDERED_ACCESS prefers fast RTV clear.
+        // Default narrowed Color2D mode: clears large multi-channel color Texture2D targets.
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, tex2d, rtv | uav, 1, 10),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 10),
             Ok(ClearMethod::Rtv(10))
         );
-        // Direct typeless R16G16B16A16_TYPELESS (9) + RTV -> mapped R16G16B16A16_FLOAT (10).
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, tex2d, rtv | uav, 1, 9),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 9),
             Ok(ClearMethod::Rtv(10))
         );
-        // Direct pure UAV (no RTV) -> UAV float / uint clear.
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, tex2d, uav, 1, 26),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, uav, 1, 26),
             Ok(ClearMethod::Uav(26, ClearValueKind::Float))
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, tex2d, uav, 1, 42),
-            Ok(ClearMethod::Uav(42, ClearValueKind::Uint))
-        );
-        // Compute queue never uses RTV even if ALLOW_RENDER_TARGET is set; uses UAV clear.
-        assert_eq!(
-            plan_zero_desc([u, LAYOUT_COMPUTE_UNORDERED_ACCESS], 1, false, true, true, tex2d, rtv | uav, 1, 10),
+            plan_zero_desc([u, LAYOUT_COMPUTE_UNORDERED_ACCESS], 1, false, true, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 10),
             Ok(ClearMethod::Uav(10, ClearValueKind::Float))
+        );
+        // Color2D filters out tiny luminance/exposure pyramids, 1/2-channel & integer stats, and 3D volumes!
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 1, 1, uav, 1, 10),
+            Err(Some("filtered_small_dim"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 140, 78, uav, 1, 26),
+            Err(Some("filtered_small_dim"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, uav, 1, 42),
+            Err(Some("filtered_non_color_format"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, uav, 1, 41),
+            Err(Some("filtered_non_color_format"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex3d, 256, 256, uav, 1, 10),
+            Err(Some("filtered_non_2d"))
+        );
+        // ReadOnly mode skips -> UNORDERED_ACCESS, still clears -> READ.
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::ReadOnly, tex2d, 960, 540, uav, 1, 26),
+            Err(None)
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, AliasClearMode::ReadOnly, tex2d, 960, 540, uav, 1, 26),
+            Ok(ClearMethod::Uav(26, ClearValueKind::Float))
+        );
+        // All mode still clears R32_UINT / small / 3D for A/B debugging.
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, tex2d, 960, 540, uav, 1, 42),
+            Ok(ClearMethod::Uav(42, ClearValueKind::Uint))
         );
         // Safety rejections: depth flag, depth format, buffer, MSAA, copy queue.
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, tex2d, dsv | uav, 1, 41),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, tex2d, 960, 540, dsv | uav, 1, 41),
             Err(None)
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, tex2d, uav, 1, 44),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, tex2d, 960, 540, uav, 1, 44),
             Err(None)
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, buf, uav, 1, 42),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, buf, 960, 540, uav, 1, 42),
             Err(Some("unsupported_dimension"))
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, true, tex2d, rtv, 4, 10),
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv, 4, 10),
             Err(Some("multisampled"))
         );
         assert_eq!(
-            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, false, false, true, tex2d, rtv | uav, 1, 10),
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, false, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 10),
             Err(Some("copy_queue"))
         );
     }
