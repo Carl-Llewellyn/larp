@@ -2424,25 +2424,29 @@ pub(super) fn heap_first_lane_for(
 /// `dx.op.sample` / `sampleBias` hangs with `0x887A0006` / `PAGE FAULT: NONE`),
 /// off elsewhere, and overrideable via `LARP_PS_KEEP_WATERFALL=0|1`.
 pub fn ps_keep_waterfall_enabled() -> bool {
-    ps_keep_waterfall_for(
-        host_is_amd(),
-        super::on_wine(),
-        barycentrics_emulated(),
-        std::env::var("LARP_PS_KEEP_WATERFALL").ok().as_deref(),
-    )
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let override_val = *OVERRIDE.get_or_init(|| {
+        parse_ps_keep_waterfall_override(std::env::var("LARP_PS_KEEP_WATERFALL").ok().as_deref())
+    });
+    override_val.unwrap_or_else(|| host_is_amd() && !super::on_wine() && barycentrics_emulated())
 }
 
+fn parse_ps_keep_waterfall_override(override_val: Option<&str>) -> Option<bool> {
+    match override_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => Some(true),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn ps_keep_waterfall_for(
     is_amd: bool,
     on_wine: bool,
     emulated_bary: bool,
     override_val: Option<&str>,
 ) -> bool {
-    match override_val.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => is_amd && !on_wine && emulated_bary,
-    }
+    parse_ps_keep_waterfall_override(override_val).unwrap_or(is_amd && !on_wine && emulated_bary)
 }
 
 #[cfg(test)]
