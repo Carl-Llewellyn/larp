@@ -18,6 +18,7 @@ the run held its spots first: `../trackcheck.py ~/git/larp/work/bench/cap-<run>/
 | `copyshape.py RUN` | diagnostics (33f0417+) | copies by place and size; "busy seen from the PC" (not card time: superseded by the stamps) |
 | `barprobe.py RUN` | diagnostics, `LARP_FEED_BAR_PROBE=1` | CPU cost of writing the heap feed straight into card memory |
 | `rgp_queues.py FILE.rgp` | an RGP trace (`bench.py --rgp-at`) | queue timing without the GUI; read its caution: traced frames distort cross-queue timing |
+| `abcompare.py PATTERN [--base TEXT]` | route runs whose job labels match PATTERN (SQL LIKE) | per spot: each label group's fps (runs and mean) and change against the base group; per run validity (cache misses) and gap bridging |
 | `fork_compare.py [RUN ...]` | any (from job 297 on) | the fork comparison: per run, route spots' fps or a timed run's last 480 s (larp or Vesper) |
 | `tracy_idle.py BASE THREADS` | a Tracy export (`work/profiles/tracy-run<N>-<spot>`) | CPU zones open during GPU idle |
 | `tracy_chain.py BASE SUB FENCE` | as above | per GPU gap: when the submitter and the fence thread woke |
