@@ -1,6 +1,7 @@
 # Route-run analysis scripts
 
-Scripts behind the perf-plan findings of 2026-12-09 (`docs/research/perf-plan.md`, "Start here"). All run on makwa.
+Scripts behind the perf-plan findings of 2026-12-09 (`docs/research/perf-plan.md`, "Start here"). How to run the
+benches and read them, for anyone: `docs/profiling.md`. Except `spotlog.py`, these run on makwa (bench.db).
 
 Per-spot scripts read `/tmp/holds-<run>/`, written by `holdslice.sh <run>` from the run's log in `bench.db`. A
 spots route (`LARP_ROUTE=spots`) logs `spots: holding <spot>` / `hold done`; each hold becomes `<spot>.log`. Check
@@ -8,6 +9,7 @@ the run held its spots first: `../trackcheck.py ~/git/larp/work/bench/cap-<run>/
 
 | Script | Needs (build, env) | Says |
 |---|---|---|
+| `spotlog.py LOG` | any spots run's log (no bench.db; standard library only) | per spot: fps median and low, card time split, heaviest shaders. For runs outside the bench: see `docs/profiling.md` |
 | `holdslice.sh RUN` | any spots run | slices the log per hold |
 | `spotcard.py RUN` | `LARP_CARD_TIMES=1` | card time per spot: busy, mesh, draws, compute, idle, "behind a wait for the copy queue" |
 | `copystamps.py RUN` | diagnostics, `LARP_COPY_STAMPS=1` | the graphics queue's stall behind the copy queue, split into copies still running vs done |

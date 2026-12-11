@@ -3,7 +3,7 @@
 diagnostics build), per spot, with the graphics queue's copy-queue wait. NOTE: 'busy seen from the PC' is not the
 copies' card time (it includes sharing the GPU); use copystamps.py / copybatchfit.py for that."""
 import re, statistics as st, sys
-sys.path.insert(0, "/home/carl/git/larp/src/tools/bench")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent))
 import cardtimes as ct
 KEY = "between lists: a submission sent and not begun, behind a wait for the copy queue"
 run = sys.argv[1]

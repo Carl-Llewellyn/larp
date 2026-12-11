@@ -4,7 +4,7 @@ draws, compute, idle between lists and the part of it "behind a wait for the cop
 (a window whose idle is 30%+ over the hold's median is dropped: an RGP capture or a Sunshine stream in it)."""
 import sys, statistics as st
 run = sys.argv[1]
-sys.path.insert(0, "/home/carl/git/larp/src/tools/bench")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent))
 import cardtimes as ct
 print(f"{'spot':10} {'win':>3} {'busy':>6} {'mesh':>6} {'draws':>6} {'comp':>6} {'idle':>6} {'copyq':>6}")
 for spot, skip in [("street", 0), ("towers", 0), ("overpass", 0), ("underpass", 0)]:
