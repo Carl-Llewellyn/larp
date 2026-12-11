@@ -9288,34 +9288,30 @@ mod picks_tests {
 }
 
 /// Whether Texture2D UAV outputs of dropped RT compute passes are cleared to
-/// zero (`LARP_CLEAR_DROPPED_RT`). Defaults to ON when the host lacks DXR 1.1
-/// (`RaytracingTier < 1.1`), OFF elsewhere; `0`/`off`/`false` disables for A/B.
+/// zero (`LARP_CLEAR_DROPPED_RT=1`). Off unless asked for, on every host.
+///
+/// It was on by default on hosts without DXR 1.1, but zero is not a neutral value for every dropped pass.
+/// On the RX 5700 XT (RT fallback on) the only pass it cleared, day or night, was `559d9f0184e15fe3`
+/// (CS_TraceShadowRays_Checkerboard): a per-pixel light shadow factor (R8_UINT, `uint(255 * v)`) and the
+/// pass's tile data (R32_UINT). The title still runs that pass and its lights still read it, and a zero
+/// shadow factor reads as fully shadowed: every light (street lamps, headlights, car interiors) flickered in
+/// sync at night. With the clear off, no flicker and reflections unchanged (their fix is
+/// `LARP_ALIAS_CLEAR_UAV`).
 fn clear_dropped_rt_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let missing_dxr_1_1 = crate::host::host().is_some_and(|h| {
-            crate::host::raytracing_tier(&h.device).unwrap_or(0)
-                < windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_TIER_1_1.0
-        });
-        let on = clear_dropped_rt_for(
-            missing_dxr_1_1,
-            std::env::var("LARP_CLEAR_DROPPED_RT").ok().as_deref(),
-        );
+        let on = clear_dropped_rt_for(std::env::var("LARP_CLEAR_DROPPED_RT").ok().as_deref());
         if on {
-            tracing::info!(
-                default = missing_dxr_1_1,
-                "dropped RT compute: Texture2D UAV outputs will be cleared to zero (LARP_CLEAR_DROPPED_RT)"
-            );
+            tracing::info!("dropped RT compute: Texture2D UAV outputs will be cleared to zero (LARP_CLEAR_DROPPED_RT)");
         }
         on
     })
 }
 
-fn clear_dropped_rt_for(missing_dxr_1_1: bool, override_val: Option<&str>) -> bool {
+fn clear_dropped_rt_for(override_val: Option<&str>) -> bool {
     match override_val.map(str::trim) {
         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
-        _ => missing_dxr_1_1,
+        _ => false,
     }
 }
 
@@ -9345,22 +9341,16 @@ fn note_cleared_dropped_rt(
 #[cfg(test)]
 #[test]
 fn clear_dropped_rt_policy_table() {
-    for (missing_dxr, override_val, expected) in [
-        (false, None, false),
-        (true, None, true),
-        (false, Some(""), false),
-        (true, Some(""), true),
-        (false, Some("1"), true),
-        (false, Some("true"), true),
-        (false, Some("ON"), true),
-        (true, Some("0"), false),
-        (true, Some("false"), false),
-        (true, Some("OFF"), false),
+    for (override_val, expected) in [
+        (None, false),
+        (Some(""), false),
+        (Some("1"), true),
+        (Some("true"), true),
+        (Some("ON"), true),
+        (Some("0"), false),
+        (Some("false"), false),
+        (Some("OFF"), false),
     ] {
-        assert_eq!(
-            clear_dropped_rt_for(missing_dxr, override_val),
-            expected,
-            "missing_dxr={missing_dxr} override={override_val:?}"
-        );
+        assert_eq!(clear_dropped_rt_for(override_val), expected, "override={override_val:?}");
     }
 }
