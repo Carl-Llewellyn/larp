@@ -1,54 +1,96 @@
 #!/usr/bin/env python3
-"""abcompare.py PATTERN [--base TEXT]: per-spot FPS of route runs grouped by their job's label, against a base.
+"""abcompare.py PATTERN [--base TEXT]: route and flight runs grouped by their job's label, against a base.
 
 PATTERN is an SQL LIKE pattern on the job label (e.g. 'vodka A/B:%'); --base is text in the base group's label
-(default 'base'). Per spot and group: the median of each run's 5-second fps reports, their mean, and the change
-against the base's mean. Then per run: status, shader cache misses / pipelines created without a blob (a measured
-run must have 0 of both), where logged gap bridging (LARP_HEAP_GAP), and memory: the card's own memory in use as
-the system counts it (median and max of the periodic reports), the host copies' largest size, and the streamer's
-refusals at the end. Runs not finished yet are listed as such."""
-import argparse, collections, re, sqlite3, statistics as st, sys
+(default 'base'). A run's measured stretches are its spots' holds (LARP_ROUTE=spots) or the flight from its start
+(LARP_ROUTE=downtown, job kind control). Per stretch and group, from larp's reports every ~5 s:
+  fps       the median of the run's fps reports; the group's mean of those; change against the base's mean
+  p99       frame pacing from "times between presents": the median over the stretch's windows of each window's
+            99th percentile frame time (ms), and the worst window's p99 (a stutter shows here, not in fps)
+  longest   the longest single frame time in the stretch (ms)
+Then per run: how it ended, shader cache misses / pipelines without a blob (a measured run has 0 of both), the
+monitor (a run whose swap chain was scaled to a monitor that is not 1920x1080 is not valid), gap bridging where
+logged, card memory in use (median, max), host copies' largest size and the streamer's refusals.
+Not valid runs are listed but left out of the tables. Runs not finished yet are listed as such."""
+import argparse, collections, re, sqlite3, statistics as st
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fork_compare import route, DB  # per-hold fps reports from a run's log
 
+DB = Path.home() / "git/larp/work/bench/bench.db"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+FPS = re.compile(r"larp_gpu::host: ([\d.]+) fps, ([\d.]+) ms/frame")
+PRESENT = re.compile(r"times between presents over (\d+) frames: shortest ([\d.]+) ms, median ([\d.]+), "
+                     r"95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+)")
+
+def stretches(log):
+    """{stretch: {"fps": [...], "p99": [...], "longest": [...]}} and the log's text."""
+    out, cur, text = {}, None, []
+    for raw in open(log, errors="replace"):
+        line = ANSI.sub("", raw); text.append(line)
+        if "spots: holding " in line:
+            cur = line.split("spots: holding ")[1].split()[0]
+        elif "hold done" in line:
+            cur = None
+        elif "bench route: downtown: start" in line:
+            cur = "flight"
+        elif cur and (m := FPS.search(line)):
+            out.setdefault(cur, collections.defaultdict(list))["fps"].append(float(m.group(1)))
+        elif cur and (m := PRESENT.search(line)):
+            d = out.setdefault(cur, collections.defaultdict(list))
+            d["p99"].append(float(m.group(5))); d["longest"].append(float(m.group(6)))
+    return out, "".join(text)
+
 ap = argparse.ArgumentParser(); ap.add_argument("pattern"); ap.add_argument("--base", default="base")
 a = ap.parse_args()
 c = sqlite3.connect(DB)
 rows = c.execute("""select r.id, j.id, json_extract(j.params,'$.label'), r.status, r.end_reason, r.log, j.status
                     from jobs j left join runs r on r.job_id = j.id
-                    where json_extract(j.params,'$.label') like ? and j.kind = 'route' order by j.id""", (a.pattern,)).fetchall()
-groups, notes, spots = collections.OrderedDict(), [], []
+                    where json_extract(j.params,'$.label') like ? and j.kind in ('route', 'control') order by j.id""",
+                 (a.pattern,)).fetchall()
+groups, notes, names = collections.OrderedDict(), [], []
 for run, job, label, status, end, log, jstatus in rows:
-    if run is None or status == "running" or not log:
+    if run is None or status == "running" or not log or not Path(log).exists():
         notes.append(f"job {job} ({label}): {'running' if status == 'running' else jstatus}"); continue
-    fps = {s: st.median(f for f, _ in v) for s, v in route(log).items() if v}
-    for s in fps:
-        if s not in spots: spots.append(s)
-    groups.setdefault(label, []).append((run, fps))
-    text = ANSI.sub("", Path(log).read_text(errors="replace"))
+    s, text = stretches(log)
     cache = re.findall(r"shader_cache_misses[ =:]*(\d+)", text)
     blob = re.findall(r"created_without_blob[ =:]*(\d+)", text)
-    bridged = re.findall(r"([\d.]+) gaps bridged, ([\d.]+) MB", text)
-    b = f"; bridged {st.mean(float(x) for x, _ in bridged):.0f} gaps/frame, {st.mean(float(y) for _, y in bridged):.3f} MB/frame" if bridged else ""
+    mon = re.findall(r"swap chain \d+x\d+ on a (\d+x\d+) monitor", text)
+    why = []
+    if status != "ok": why.append(f"{status}")
+    if not (cache and blob and cache[-1] == "0" and blob[-1] == "0"): why.append("recompiled or no cache counters")
+    if not mon or mon[0] != "1920x1080": why.append(f"monitor {mon[0] if mon else '?'}")
+    if not s: why.append("no measured stretch")
+    extra = ""
+    if (b := re.findall(r"([\d.]+) gaps bridged, ([\d.]+) MB", text)):
+        extra += f"; bridged {st.mean(float(x) for x, _ in b):.0f} gaps/frame, {st.mean(float(y) for _, y in b):.3f} MB/frame"
     card = [int(x) for x in re.findall(r"the card's own in use (\d+) MB", text)]
-    refused = re.findall(r"streamed memory: (\d+) refusals", text)
     copies = [float(x) for x in re.findall(r"host copies of title memory \d+ alive ([\d.]+) MB", text)]
-    if card: b += f"; card memory in use median {st.median(card)} MB, max {max(card)} MB"
-    if copies: b += f"; host copies max {max(copies):.0f} MB"
-    if refused: b += f"; streamer refusals {int(refused[-1]):,}"
-    ok = cache and blob and cache[-1] == "0" and blob[-1] == "0"
-    notes.append(f"run {run} ({label}): {end}; misses {cache[-1] if cache else '?'}, without blob {blob[-1] if blob else '?'}"
-                 f"{'' if ok else '  <-- NOT VALID for timing'}{b}")
+    refused = re.findall(r"streamed memory: (\d+) refusals", text)
+    if card: extra += f"; card memory median {st.median(card)} MB, max {max(card)} MB"
+    if copies: extra += f"; host copies max {max(copies):.0f} MB"
+    if refused: extra += f"; refusals {int(refused[-1]):,}"
+    notes.append(f"run {run} ({label}): {end}; misses {cache[-1] if cache else '?'}, without blob {blob[-1] if blob else '?'}, "
+                 f"monitor {mon[0] if mon else '?'}{extra}" + (f"  <-- NOT VALID: {', '.join(why)}" if why else ""))
+    if why:
+        continue
+    for k in s:
+        if k not in names: names.append(k)
+    groups.setdefault(label, []).append((run, s))
 base = next((g for g in groups if a.base in g), None)
 w = max([len(g) for g in groups] + [10])
-for s in spots:
-    print(f"\n{s}")
-    bm = st.mean(f[s] for _, f in groups[base] if s in f) if base else None
+def stat(runs, k, key, f):
+    v = [f(d[k][key]) for _, d in runs if k in d and d[k][key]]
+    return v
+for k in names:
+    print(f"\n{k}" + ("" if k != "flight" else "  (from the flight's start to the run's end)"))
+    print(f"  {'':<{w}}  {'fps':>5}  {'vs base':>7}   {'p99 ms':>6}  {'worst p99':>9}  {'longest':>7}   runs (fps / p99 median)")
+    bm = st.mean(stat(groups[base], k, "fps", st.median)) if base and stat(groups[base], k, "fps", st.median) else None
     for g, runs in groups.items():
-        v = [f[s] for _, f in runs if s in f]
-        if not v: continue
-        m = st.mean(v); d = f"{100 * (m / bm - 1):+5.1f}%" if bm and g != base else "  base" if g == base else ""
-        print(f"  {g:<{w}}  {m:5.1f} fps  {d}   runs: {', '.join(f'{x:.1f}' for x in v)}")
+        fps = stat(runs, k, "fps", st.median)
+        if not fps: continue
+        p99 = stat(runs, k, "p99", st.median); worst = stat(runs, k, "p99", max); lng = stat(runs, k, "longest", max)
+        m = st.mean(fps)
+        d = "   base" if g == base else (f"{100 * (m / bm - 1):+6.1f}%" if bm else "")
+        per = ", ".join(f"{f:.1f}/{p:.0f}" for f, p in zip(fps, p99)) if p99 else ", ".join(f"{f:.1f}" for f in fps)
+        print(f"  {g:<{w}}  {m:5.1f}  {d:>7}   {st.mean(p99) if p99 else float('nan'):6.1f}  "
+              f"{max(worst) if worst else float('nan'):9.1f}  {max(lng) if lng else float('nan'):7.1f}   {per}")
 print("\nruns:"); [print("  " + n) for n in notes]

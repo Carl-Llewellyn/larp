@@ -171,6 +171,27 @@ def session_env():
     return {k: env[k] for k in SESSION_VARS if k in env}
 
 
+def bench_monitor():
+    """Puts the cursor in the middle of the monitor a run's window should open on, and focuses it (Hyprland opens
+    a new window on the focused monitor). That is the bottom-left landscape monitor: of the enabled monitors not
+    turned a quarter (transform 0 or 2), the lowest, then the leftmost by their top-left corners. A run on a
+    portrait or scaled monitor scales its swap chain to show it (the log's "swap chain ... on a WxH monitor");
+    abcompare.py marks such a run not valid. Returns what was done, for the run's marks."""
+    e = {**os.environ, **session_env()}
+    try:
+        r = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=5, env=e)
+        mons = [m for m in json.loads(r.stdout) if not m.get("disabled") and m.get("transform", 0) in (0, 2)]
+    except (subprocess.SubprocessError, ValueError, OSError) as err:
+        return f"no monitor placed: hyprctl ({err})"
+    if not mons:
+        return "no monitor placed: no landscape monitor"
+    m = max(mons, key=lambda m: (m["y"], -m["x"]))
+    cx, cy = m["x"] + m["width"] // 2, m["y"] + m["height"] // 2
+    for cmd in (["dispatch", "focusmonitor", m["name"]], ["dispatch", "movecursor", str(cx), str(cy)]):
+        subprocess.run(["hyprctl", *cmd], capture_output=True, text=True, timeout=5, env=e)
+    return f"{m['name']} {m['width']}x{m['height']} at {m['x']},{m['y']}: focused, cursor at {cx},{cy}"
+
+
 def session_up():
     """A graphical session is up: its Wayland socket exists."""
     e = session_env()
@@ -347,6 +368,7 @@ class Watch:
             # where the player is, 4 times a second (route.rs `track`): shows a run that left its route
             env.setdefault("LARP_ROUTE_TRACK", winpath(self.cap / "track.csv"))
             self.c.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (self.run, "track", str(self.cap / "track.csv"), time.time()))
+        self.mark("monitor", bench_monitor())  # the window opens on the bottom-left landscape monitor
         args = [str(RUN_SH), "--profile", self.p["profile"], "--gpu", self.p["gpu"]] + self.p.get("args", [])
         self.proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      start_new_session=True)
