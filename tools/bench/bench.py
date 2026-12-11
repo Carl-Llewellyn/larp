@@ -1107,6 +1107,10 @@ def cmd_status(a):
     st = json.loads(STATUS.read_text()) if STATUS.exists() else {}
     alive = st.get("daemon_pid") and Path(f"/proc/{st['daemon_pid']}").exists() and time.time() - st.get("t", 0) < 30
     print(f"daemon: {'up pid ' + str(st['daemon_pid']) if alive else 'DOWN'}")
+    if alive and st.get("paused"):
+        print(f"  paused: {st['paused']} (remove work/bench/pause to resume)")
+    if alive and st.get("waiting"):
+        print(f"  waiting: {st['waiting']}")
     if st.get("run"):
         b = st.get("beacon") or {}
         pl = b.get("pipelines", {})
