@@ -1349,6 +1349,8 @@ impl HostPipeline {
         let cs = HostPipeline {
             compute: true,
             mesh: false,
+            pso_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&cs_pso).ok(),
+            root_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&cs_root).ok(),
             pso: cs_pso,
             root: cs_root,
             stages: vec![stage],
@@ -1453,6 +1455,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: true,
+            pso_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&pso).ok(),
+            root_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&root).ok(),
             pso,
             root,
             stages,
@@ -1579,6 +1583,8 @@ impl HostPipeline {
         let cs = HostPipeline {
             compute: true,
             mesh: false,
+            pso_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&cs_pso).ok(),
+            root_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&cs_root).ok(),
             pso: cs_pso,
             root: cs_root,
             stages: vec![stage],
@@ -1679,6 +1685,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: true,
+            pso_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&pso).ok(),
+            root_unk: windows::core::Interface::cast::<windows::core::IUnknown>(&root).ok(),
             pso,
             root,
             stages,
