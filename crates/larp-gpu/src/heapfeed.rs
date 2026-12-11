@@ -691,7 +691,21 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         {
             let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
             while i < pieces.len() && n < pending.len() {
-                let (a, b) = pieces[i];
+                let (announced, b) = pieces[i];
+                // Bridged ([`heap_gap`]): the piece starts back at the end of this shard's last copy.
+                let gap = match s.queued.last() {
+                    Some(prev) if heap_gap() > 0 => {
+                        let prev_end = start + (prev.at + prev.len) as usize;
+                        (announced > prev_end
+                            && announced - prev_end <= heap_gap()
+                            && SEQ.load(Ordering::Relaxed) == prev.seq + 1
+                            && !meets_cards_own(prev_end, announced))
+                            .then(|| announced - prev_end)
+                            .unwrap_or(0)
+                    }
+                    _ => 0,
+                };
+                let a = announced - gap;
                 match s.staging.cut_from((b - a) as u64, &mut made) {
                     Ok(Piece { buffer, offset, data, arena }) => {
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
@@ -722,7 +736,11 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         n += 1;
                         i += 1;
                         s.counts[2 * event as usize] += 1;
-                        s.counts[2 * event as usize + 1] += (b - a) as u64;
+                        s.counts[2 * event as usize + 1] += (b - announced) as u64;
+                        if gap > 0 {
+                            BRIDGED[0].fetch_add(1, Ordering::Relaxed);
+                            BRIDGED[1].fetch_add(gap as u64, Ordering::Relaxed);
+                        }
                     }
                     Err(w) => {
                         want = Some(w);
@@ -754,6 +772,36 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         }
     }
     true
+}
+
+/// Gap bridging, after skuza-oss/vodka (`LARP_HEAP_GAP`, bytes, default 2048; 0 turns it off): a
+/// range a thread announces that starts at most this many bytes after the end of the copy it
+/// queued last, in its own shard and with no copy numbered between them, is taken together with
+/// the gap's bytes from title memory, so the two copies touch and merge into one. The gap's bytes
+/// were not announced: they are whatever title memory holds at this announcement, which may be
+/// bytes the title has written for a later use and not announced yet (the A/B this switch is for).
+/// Gaps that meet the card's own ranges are never bridged.
+fn heap_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let gap = std::env::var("LARP_HEAP_GAP").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2048);
+        tracing::info!(gap, "the fed graphics heap: gaps between a thread's copies bridged up to this many bytes (LARP_HEAP_GAP, after vodka)");
+        gap
+    })
+}
+
+/// Gaps bridged ([`heap_gap`]) and their bytes, since the last frame line.
+static BRIDGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether title memory `[from, to)` meets any of the card's own ranges.
+fn meets_cards_own(from: usize, to: usize) -> bool {
+    CARDS_OWN_ANY.load(Ordering::Acquire)
+        && cards_own_mine(|own| {
+            own.is_some_and(|own| {
+                let i = own.partition_point(|&(_, b)| b <= from);
+                own.get(i).is_some_and(|&(a, _)| a < to)
+            })
+        })
 }
 
 /// Every shard's queue, taken for submission `number` with all shards held,
@@ -2131,6 +2179,15 @@ pub(crate) fn line(frames: f64) {
     }
     if !made() {
         return;
+    }
+    let bridged: [u64; 2] = std::array::from_fn(|i| BRIDGED[i].swap(0, Ordering::Relaxed));
+    if heap_gap() > 0 {
+        tracing::info!(
+            "the fed graphics heap per frame: {:.1} gaps bridged, {:.3} MB of unannounced title bytes copied with them (LARP_HEAP_GAP {})",
+            bridged[0] as f64 / frames,
+            bridged[1] as f64 / 1e6 / frames,
+            heap_gap(),
+        );
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
