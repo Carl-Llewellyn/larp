@@ -4,7 +4,9 @@
 PATTERN is an SQL LIKE pattern on the job label (e.g. 'vodka A/B:%'); --base is text in the base group's label
 (default 'base'). Per spot and group: the median of each run's 5-second fps reports, their mean, and the change
 against the base's mean. Then per run: status, shader cache misses / pipelines created without a blob (a measured
-run must have 0 of both), and, where logged, gap bridging (LARP_HEAP_GAP). Runs not finished yet are listed as such."""
+run must have 0 of both), where logged gap bridging (LARP_HEAP_GAP), and memory: the card's own memory in use as
+the system counts it (median and max of the periodic reports), the host copies' largest size, and the streamer's
+refusals at the end. Runs not finished yet are listed as such."""
 import argparse, collections, re, sqlite3, statistics as st, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,6 +32,12 @@ for run, job, label, status, end, log, jstatus in rows:
     blob = re.findall(r"created_without_blob[ =:]*(\d+)", text)
     bridged = re.findall(r"([\d.]+) gaps bridged, ([\d.]+) MB", text)
     b = f"; bridged {st.mean(float(x) for x, _ in bridged):.0f} gaps/frame, {st.mean(float(y) for _, y in bridged):.3f} MB/frame" if bridged else ""
+    card = [int(x) for x in re.findall(r"the card's own in use (\d+) MB", text)]
+    refused = re.findall(r"streamed memory: (\d+) refusals", text)
+    copies = [float(x) for x in re.findall(r"host copies of title memory \d+ alive ([\d.]+) MB", text)]
+    if card: b += f"; card memory in use median {st.median(card)} MB, max {max(card)} MB"
+    if copies: b += f"; host copies max {max(copies):.0f} MB"
+    if refused: b += f"; streamer refusals {int(refused[-1]):,}"
     ok = cache and blob and cache[-1] == "0" and blob[-1] == "0"
     notes.append(f"run {run} ({label}): {end}; misses {cache[-1] if cache else '?'}, without blob {blob[-1] if blob else '?'}"
                  f"{'' if ok else '  <-- NOT VALID for timing'}{b}")
