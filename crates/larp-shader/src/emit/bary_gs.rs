@@ -625,6 +625,7 @@ mod tests {
                     // The perspective centre's i and j in v0 and v1.
                     input_addr: 1 << 1,
                     db_shader_control: 0,
+                    cb_shader_mask: 0xf,
                     patches: Vec::new(),
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
