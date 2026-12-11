@@ -15,9 +15,11 @@ here has been used on an RX 5700 XT under Linux (RADV); the per-spot route and t
 4. **Rank with card times, explain with RGP, prove with an experiment.** Card times (below) say *where* the time
    goes. An RGP trace says *why* one item is slow. Only an A/B run (or a leave-out run) says what fixing it is
    *worth*. Don't change code on a ranking or a trace alone.
-5. **Measurement switches cost time.** `LARP_CARD_TIMES=1` raised frame time from about 41 to 61-64 ms on an
-   RTX 2060 SUPER ([#4172](https://github.com/larpcity/larp/issues/4172)); on RADV the timestamps don't stall,
-   but the cost is still a measurement, not an assumption. An RGP-traced frame runs about 2x slower.
+5. **Measurement switches cost time.** `LARP_CARD_TIMES=1` cost 6-8% FPS at every spot on an RX 5700 XT (RADV,
+   two runs each way, the same build: street 13.0 vs 13.8 fps, towers 18.7 vs 20.1, overpass 12.3 vs 13.2,
+   underpass 16.0 vs 17.0), and raised frame time from about 41 to 61-64 ms on an RTX 2060 SUPER
+   ([#4172](https://github.com/larpcity/larp/issues/4172)). Compare runs only with the same switches, and leave it
+   unset to measure normal FPS. An RGP-traced frame runs about 2x slower.
 
 ## 1. The spots route: FPS and GPU time per place (anyone)
 
