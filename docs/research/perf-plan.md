@@ -75,6 +75,15 @@ F10 and Shift+F9 kept).
   flights`) during most GPU idle; the 0.9-1.8 ms cross-queue wake-up.
 - Mesh emulation, the largest GPU item, is not yet split into expansion and raster.
 - The 1080 Ti has not been measured on this route.
+- **TODO: mine `refs/skuza-oss__vodka` (skuza's NVIDIA/Windows larp fork, cloned 2026-12-10 at 901ec6c) for
+  optimizations.** No mesh emulation (RTX only), but most of its claimed gains are CPU-side, which is where downtown
+  is partly bound (towers): fat LTO + PGO (its v0.3.0: CPU frame prep 6.2 -> 3.0 ms), byte_views SRV cache (~2,500
+  SRVs a frame), zero-copy standing descriptor tables, HostList MRU/dirty masks, minimal-span SetRoot32BitConstants,
+  sharded heap feed (#3859), deferred multithreaded command lists (#3863), mimalloc, AVX2 safecopy. Its "2 KB/1 MB
+  heapfeed gap coalescing" contradicts our finding that joining copies across gaps is unsafe (gap bytes not final):
+  find out what makes theirs barrier-aware before trusting it. Several items are upstream PR numbers: first check
+  which are already in our v1.3.1 base. Its figures are RTX 3070 + Windows, their own route: measure each candidate
+  on our spots route (A/B), none on its claim.
 - A long recorded drive, v1.3.1 against merge1209, for the under-10 GB residency fix (#4650).
 - Two-card frame generation: one card renders, the other (monitor plugged into it) generates the in-between frames,
   as Lossless Scaling does on Windows. On makwa: the 5700 XT renders, the 1080 Ti generates (or the reverse once

@@ -90,3 +90,4 @@ https://github.com/microsoft/DirectXShaderCompiler
 https://github.com/GPUOpen-Drivers/xgl
 https://github.com/GPUOpen-Tools/radeon_gpu_analyzer
 https://github.com/Oryx89/cnf
+https://github.com/skuza-oss/vodka
