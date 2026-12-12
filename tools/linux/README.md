@@ -1,5 +1,8 @@
 # Linux tooling
 
+New here? Start at [`docs/fork/START-HERE.md`](../../docs/fork/START-HERE.md): the rules, the machines and which
+tool to use for what. This page is the Linux tooling's detail.
+
 larp is a Windows program (D3D12, Win32). On Linux it is cross-built with cargo-xwin and run under
 Wine with vkd3d-proton (D3D12 → Vulkan) and DXVK's dxgi. Native Linux output is the long-term goal.
 Profile first, then replace Wine-hosted pieces where the profiles show they cost something.
@@ -18,6 +21,8 @@ Profile first, then replace Wine-hosted pieces where the profiles show they cost
 ```sh
 tools/linux/configure.sh /path/to/dump      # once: folder with game_scarlett_master.exe
 tools/linux/build.sh release                # or diag | tracy | dev  -> work/bin-<profile>/
+tools/linux/build-variant.sh release vodkab perf/vodka-b   # any branch/commit -> work/bin-release.vodkab
+tools/linux/build-variant.sh play vodkab perf/vodka-b      # to play: no logging, fat LTO -> ./play.sh --build play.vodkab
 tools/linux/run.sh                          # Series X, 60 fps, RX 5700 XT; log work/logs/play.log
 tools/linux/run.sh --gpu nvidia             # GTX 1080 Ti; ray tracing is off on both cards (LARP_HOST_RT=0)
 LARP_LOG=debug tools/linux/run.sh --profile diag
@@ -67,6 +72,8 @@ of them at the start. `drawn-pipelines.txt` holds the ~1,200 that draws actually
 | samply | `run.sh --samply`, then `samply load work/profiles/samply-*.json.gz` | the same samples in the Firefox Profiler; reads larp.pdb for larp's frames |
 | GPU | `LARP_GPU_TIMING=1`, F9 overlay; `VKD3D_PROFILE`, RenderDoc (`renderdoccmd`) on the Vulkan side | per-pass GPU time |
 | gdb | `run.sh --gdb`, then `gdb -ex 'target extended-remote :2345'` | debugger |
+| RGP | bench `--rgp-at S`, or `MESA_VK_TRACE=rgp` + a trigger file; RGP in `~/opt/rdts/`; `rgp/{shot,click,drag}.sh` drive its window | one frame on the 5700 XT: waves, registers, barriers, ISA (`docs/fork/START-HERE.md`, "RGP on makwa") |
+| one shader offline | `xlate-one.sh <larp.exe> <container>...` (own prefix on the Kingston drive) | translate and make its pipeline on the 1080 Ti: compiler crashes without the game |
 
 perf and attaching debuggers need (once per boot, or put the settings in `/etc/sysctl.d/`):
 
@@ -111,11 +118,11 @@ display is 1920x1080, and nothing may target above it: `resolution = 1080p`, and
 | No Vulkan ray query | The 65 RT programs are refused and their dispatches dropped. The title's structure builds still go to the console library. | `LARP_HOST_RT=0` (default) | |
 | DXVK reports vendor 0x1002 under Wine | NVIDIA is detected by device name | | 78b916e, fddc7cb |
 
-Known issue (2026-12): on the merged tree, default settings intermittently lose the device (Xid 13 TEX LAYOUT).
-`bvh_quality = low` or `rt_dynamic_shadows = off` avoids it. Builds of the same commit made in a worktree crash
-far more often than `bin-diag`; that build difference is the current lead.
-Bench 2026-12-07: the main build reached in_game in every 1080 Ti run (runs 142-152, 161-162); only the worktree
-build crashed (145, 147). Not root-caused.
+Known issue: the device is lost now and then (Xid 13 TEX LAYOUT) in every build, ours and the pack's. On
+2026-12-11 at native 1080p, Series S, `LARP_RT_FALLBACK=no-bvh`, with the leave-out pair below: v131 lost it in 1
+of 3 runs, the pack in 3 of 3 (runs 355-364); the pack held all spots with FSR at 0.4 (run 348). Not root-caused:
+the first item in `docs/fork/todo.md`. (Older notes, 2026-12-07: `bvh_quality = low` or
+`rt_dynamic_shadows = off` avoided it on the merged tree of then; worktree builds crashed more than `bin-diag`.)
 
 **On any 1080 Ti crash (Xid 13 TEX LAYOUT, DEVICE_HUNG), check these first.** cicicitroen/pascal-gtx10
 (`refs/cicicitroen__pascal-gtx10`, `larp/crates/larp-gpu/src/meshemu.rs` `PASCAL_HANGS`) traced the same Xid 13 on a

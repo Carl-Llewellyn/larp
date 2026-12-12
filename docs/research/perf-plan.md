@@ -6,9 +6,13 @@ see memory `profiling-know-game-state`.
 
 ## Start here (state at the end of 2026-12-09)
 
+> **This page is history now (2026-12-11).** Start at [`docs/fork/START-HERE.md`](../fork/START-HERE.md); the open
+> work is [`docs/fork/todo.md`](../fork/todo.md). Read this page for the findings behind them and before
+> re-measuring anything: what is here was measured, with the run that shows it.
+
 Read this section, then the "Copy queue" section at the end. Everything between is history, oldest first.
 
-**Which branch is which** (v131, vodka, the GTX 10 pack, reference repos): `docs/research/branches.md`.
+**Which branch is which** (v131, vodka, the GTX 10 pack, reference repos): `docs/fork/branches.md`.
 
 **Open investigation (2026-12-11): converting mesh shaders to native vertex and compute shaders** (mesh-less
 GPUs drawing natively; exe patching allowed). Plan, status and the full RE analysis:
@@ -70,34 +74,8 @@ pipeline from its blob): street 12.3/13.1 vs 12.3/12.1, towers 17.9/17.4 vs 17.7
 `tools/linux/build-play.sh`, then `./play.sh --build play` (fat LTO, haswell, no debug info, logging compiled out;
 F10 and Shift+F9 kept).
 
-**Open, in order (the user decides):**
-
-- B. Swap the two cards' slots so the 5700 XT gets the x16 port (user, by hand), then a route run with
-  `bin-diag.copybatches` + `LARP_COPY_STAMPS=1 LARP_COPY_BATCHES=...`. Expected (not measured): about half the
-  copy time.
-- C. Measure how many of the 53-61 MB a frame are unchanged since last sent, per kind, and what checking costs
-  (diagnostics only). Only then decide whether skipping unchanged bytes is worth building.
-- The remaining graphics idle: in Tracy (run 271) the submitter waits at its in-flight limit (`wait: the line of
-  flights`) during most GPU idle; the 0.9-1.8 ms cross-queue wake-up.
-- Mesh emulation, the largest GPU item, is not yet split into expansion and raster.
-- The 1080 Ti has not been measured on this route.
-- **TODO: mine `refs/skuza-oss__vodka` (skuza's NVIDIA/Windows larp fork, cloned 2026-12-10 at 901ec6c) for
-  optimizations.** No mesh emulation (RTX only), but most of its claimed gains are CPU-side, which is where downtown
-  is partly bound (towers): fat LTO + PGO (its v0.3.0: CPU frame prep 6.2 -> 3.0 ms), byte_views SRV cache (~2,500
-  SRVs a frame), zero-copy standing descriptor tables, HostList MRU/dirty masks, minimal-span SetRoot32BitConstants,
-  sharded heap feed (#3859), deferred multithreaded command lists (#3863), mimalloc, AVX2 safecopy. Its "2 KB/1 MB
-  heapfeed gap coalescing" contradicts our finding that joining copies across gaps is unsafe (gap bytes not final):
-  find out what makes theirs barrier-aware before trusting it. Several items are upstream PR numbers: first check
-  which are already in our v1.3.1 base. Its figures are RTX 3070 + Windows, their own route: measure each candidate
-  on our spots route (A/B), none on its claim.
-- **TODO: analyze `refs/gabztoo__LumeGX-RDNA1`** (a larp fork aimed at the RX 5700 XT, cloned 2026-12-11 at
-  16bdc88, v1.0.7; shares larp history). Not yet looked at.
-- A long recorded drive, v1.3.1 against merge1209, for the under-10 GB residency fix (#4650).
-- Two-card frame generation: one card renders, the other (monitor plugged into it) generates the in-between frames,
-  as Lossless Scaling does on Windows. On makwa: the 5700 XT renders, the 1080 Ti generates (or the reverse once
-  the 1080 Ti is reliable). Bandwidth is not the limit (a 1080p frame is about 8 MB: 0.5-1 GB/s at 60-120 fps
-  against about 6.4 GB/s on the x8 port). To find out first: whether lsfg-vk (Linux) can run its frame generation
-  on a second card, and AMD rendering with an NVIDIA display under Wine; else the Windows VM.
+**Open items** moved to [`docs/fork/todo.md`](../fork/todo.md) on 2026-12-11 (B, the slot swap, was done on
+2026-12-10: +4-7%).
 
 **Measurement traps found the hard way:**
 

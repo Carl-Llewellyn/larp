@@ -1,0 +1,21 @@
+[Unit]
+Description=larp fork chores: needs-logs reminders, anti-malware comment guard, related-PRs comments (Carl-Llewellyn/larp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/larp-gh-tend/larp-gh-tend -repo Carl-Llewellyn/larp
+# The token stays root-only on disk; systemd hands the unprivileged service a copy.
+LoadCredential=token:/etc/larp-gh-tend/token
+DynamicUser=yes
+StateDirectory=larp-gh-tend
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=64M
+CPUQuota=50%
+TimeoutStartSec=10min

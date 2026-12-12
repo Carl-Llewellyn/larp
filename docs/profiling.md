@@ -3,6 +3,8 @@
 How we measure where a frame's time goes, and how to turn that into a change that is known to help. Everything
 here has been used on an RX 5700 XT under Linux (RADV); the per-spot route and the log reader work on Windows too.
 
+On makwa, the full map of tools, machines and rules is [`docs/fork/START-HERE.md`](fork/START-HERE.md).
+
 ## The rules
 
 1. **One question per run.** A run that records something heavy (an RGP trace, Tracy, a diagnostics build) is not
@@ -121,9 +123,15 @@ python3 tools/bench/bench.py enqueue route --gpu amd --profile release.<name> --
   --env LARP_RT_FALLBACK=1 --env LARP_MESH_HOIST=1
 #   --tracy          a tracy.<name> build: a Tracy capture per spot, exported, framereport run
 #   --rgp-at 15      one RGP trace per spot, 15 s into its hold
+python3 tools/bench/analysis/abcompare.py 'label%' --base <arm>   # A/B: per spot, per arm, validity, slot, tools
 python3 tools/bench/analysis/fork_compare.py RUN...     # per-spot FPS and the cache counters (rule 2)
 bash tools/bench/analysis/holdslice.sh RUN              # then the per-spot scripts in tools/bench/analysis/
 ```
+
+Each run also records what it ran on and how: slots and link widths, CPU and RAM speeds, drivers and the RADV build
+(`runs.hw`), the method (`runs.method`), profilers and instrumentation in use (`runs.tools`), the full environment
+(`runs.env`) and the game's `settings.ini` (`runs.settings`); `abcompare.py` warns when compared runs differ in
+any of slot, method or tools.
 
 `tools/bench/analysis/README.md` lists every analysis script, what build and switches it needs, and what it says
 (copy-queue stamps and the per-batch bandwidth fit need a diagnostics build). The findings so far, with the run

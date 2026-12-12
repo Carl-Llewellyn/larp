@@ -1,0 +1,11 @@
+UPDATE ZIP - READ FIRST
+=======================
+This zip UPDATES an existing LarpCity v1.3.1 Larp folder (a FULL zip of this fork, or LarpCity v1.3.1-rc.3).
+It is NOT a first install: for that, download the FULL zip of this release.
+
+Extract it into the folder that CONTAINS your Larp folder and let it replace files. Check that you do not end
+up with Larp/Larp. It replaces bin/larp.exe and bin/shader-replace/ (and on Windows bin/launch.ps1, on Linux
+linux/), and adds FORK-README.txt and profiling/. Your options.ini is kept: the new switches use their defaults
+until you add them to it (FORK-README.txt lists them).
+
+This is an unofficial fork build: read Larp/FORK-README.txt. To go back, extract LarpCity's own UPDATE zip.
