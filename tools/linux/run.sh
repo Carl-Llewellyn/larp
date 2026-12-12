@@ -68,9 +68,10 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 export LARP_HOST_RT="${LARP_HOST_RT:-0}"
 # Neither card has DXR: upstream stops on such a GPU unless this is set (host RT stays off, its work dropped).
 export LARP_ALLOW_NO_RT="${LARP_ALLOW_NO_RT:-1}"
-# Frame snapshots (Vulkan screenshot layer: the game's own swapchain only, never the desktop). On for bench runs
-# (they set LARP_INPUT_CONTROL), off for play unless LARP_SNAPSHOTS=1. snapshots.py turns them into JPEGs.
-if [ "${LARP_SNAPSHOTS:-$([ -n "${LARP_INPUT_CONTROL:-}" ] && [ -z "${LARP_PRELOAD:-}" ] && echo 1 || echo 0)}" = 1 ] \
+# Frame snapshots (Vulkan screenshot layer: the game's own swapchain only, never the desktop). Off unless
+# LARP_SNAPSHOTS=1: the layer sits on every present, and measured runs must not carry it (bench runs have their
+# own shots on demand, LARP_CAPTURE). snapshots.py turns them into JPEGs.
+if [ "${LARP_SNAPSHOTS:-0}" = 1 ] \
    && [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_screenshot.json ]; then
     snapdir="$LARP_WORK/snapshots/$(date +%m%d-%H%M%S)-$LARP_GPU"; mkdir -p "$snapdir"
     export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}VK_LAYER_LUNARG_screenshot"
