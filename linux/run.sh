@@ -206,6 +206,15 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
 fi
 
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+# This fork release's defaults (vodka builds): each can be changed in linux.env or the environment.
+#   LARP_RT_FALLBACK  off | on | no-bvh: the title's own lighting without ray tracing; no-bvh also skips its BVH builds
+#   LARP_MESH_HOIST   1 | 0: a mesh run's dispatches ahead of its draws, one wait
+#   LARP_DEFER_LISTS  1 | 0 | auto: list calls translated on larp's own threads
+#   LARP_HEAP_GAP     bytes: gaps up to this size between a thread's heap copies sent as one copy; 0 = off
+export LARP_RT_FALLBACK="${LARP_RT_FALLBACK:-no-bvh}"
+export LARP_MESH_HOIST="${LARP_MESH_HOIST:-1}"
+export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
+export LARP_HEAP_GAP="${LARP_HEAP_GAP:-2048}"
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
