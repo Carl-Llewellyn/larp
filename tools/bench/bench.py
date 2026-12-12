@@ -61,7 +61,7 @@ def db():
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
     cols = {r[1] for r in c.execute("PRAGMA table_info(runs)")}
-    for col in ("cpu_governor", "amd_profile", "hw", "method", "tools"):
+    for col in ("cpu_governor", "amd_profile", "hw", "method", "tools", "env", "settings"):
         if col not in cols:
             c.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
     return c
@@ -190,12 +190,6 @@ def ram():
     return sticks
 
 
-def cpu_mhz_now():
-    """Each core's clock now (/proc/cpuinfo): the highest and the mean."""
-    mhz = [float(l.split(":")[1]) for l in (_read("/proc/cpuinfo") or "").splitlines() if l.startswith("cpu MHz")]
-    return {"max": round(max(mhz)), "mean": round(sum(mhz) / len(mhz))} if mhz else None
-
-
 def run_method(kind, p, env):
     """How the run measures, in one line: the route and its spots file, a flight, a replay, a timed run."""
     route = (env.get("LARP_ROUTE") or "watch").lower()
@@ -245,10 +239,37 @@ def tools_asked(p, env):
             out.add(a.lstrip("-"))
     for k, name in TOOL_ENV.items():
         v = env.get(k)
+        if k == "VKD3D_DEBUG" and v in ("warn", "err", "none", "fixme"):
+            continue  # vkd3d's normal levels, not extra logging
         if name and v and v not in ("0", "off", "false"):
-            out.add(name)
+            out.add(f"{name} ({v})" if name == "Vulkan layers" else name)
     if (w := env.get("WINEDEBUG")) and w not in ("-all", "fixme-all"):
         out.add(f"WINEDEBUG={w}")
+    return out
+
+
+def game_settings(env):
+    """The game's own settings file(s) in the run's data folder (graphics options, upscaler, quality), as text,
+    at launch: they change what is drawn as much as any switch."""
+    d = env.get("LARP_DATA_DIR")
+    if not d:
+        return None
+    root = Path(d.replace("Z:", "").replace("\\", "/"))
+    return {str(f.relative_to(root)): f.read_text(errors="replace") for f in sorted(root.glob("*/settings.ini"))} or None
+
+
+def log_env(log):
+    """The environment run.sh started the game with: the `# NAME=value` lines at the top of its log."""
+    out = {}
+    try:
+        with open(log, errors="replace") as f:
+            for i, line in enumerate(f):
+                if i > 400:
+                    break
+                if m := re.match(r"# ([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line.rstrip("\n")):
+                    out[m.group(1)] = m.group(2)
+    except OSError:
+        pass
     return out
 
 
@@ -493,6 +514,7 @@ class Watch:
         self.mark("hardware", f"{self.p['gpu']} card in slot {hw.get('slot', '?')}; CPU max {cf.get('max_mhz')} MHz; "
                   f"RAM {', '.join(sorted({str(x.get('configured')) for x in sticks})) or '?'}; kernel {hw['kernel']}")
         self.mark("method", f"{self.method}; tools: {', '.join(sorted(self.tools_seen)) or 'none'}")
+        self.c.execute("UPDATE runs SET settings=? WHERE id=?", (json.dumps(game_settings(env)), self.run))
 
     def untune(self):
         if getattr(self, "ydotoold", None) is not None:
@@ -1113,7 +1135,7 @@ class Watch:
 
     def slot_link(self):
         """Every 30 s: the run's card's slot link now (speed and width: a link that trains below what the slot
-        can do under load shows here, not in the slot's maximum), the CPU clocks, and any profiler or debugger
+        can do under load shows here, not in the slot's maximum) and any profiler or debugger
         that started since."""
         if time.time() - getattr(self, "link_last", 0) < 30:
             return
@@ -1121,11 +1143,9 @@ class Watch:
         if not hasattr(self, "root_port"):
             mine = next((g for g in gpus() if g["vendor"] == VENDORS.get(self.p["gpu"])), None)
             self.root_port = mine and mine["root_port"]
-        sample = {"cpu_mhz": cpu_mhz_now()}
         if self.root_port:
-            sample["link"] = pci_link(self.root_port)
-        self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, self.phase or "?",
-                                                              json.dumps(sample)))
+            self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, self.phase or "?",
+                                                                  json.dumps({"link": pci_link(self.root_port)})))
         # A profiler or debugger started by hand during the run counts too.
         new = tools_running() - getattr(self, "tools_seen", set())
         if new:
@@ -1170,6 +1190,12 @@ class Watch:
                            f"{self.nv_busy} busy in_game samples (throttled: power cap, cables, P8)"))
             self.mark("throttled", f"card under 1000 MHz busy in_game {self.nv_slow}/{self.nv_busy}")
         stopped_by_us = reason != "exited"
+        if self.log:
+            # Every switch the run had, defaults run.sh and the bench added included; their instrumentation counts.
+            eff = log_env(self.log)
+            self.tools_seen = getattr(self, "tools_seen", set()) | tools_asked(self.p, eff)
+            self.c.execute("UPDATE runs SET env=?, tools=? WHERE id=?",
+                           (json.dumps(eff, sort_keys=True), ", ".join(sorted(self.tools_seen)), self.run))
         self.mark("stopping", reason)
         self.stop()
         self.read_log()
