@@ -42,12 +42,13 @@ def stretches(log):
 ap = argparse.ArgumentParser(); ap.add_argument("pattern"); ap.add_argument("--base", default="base")
 a = ap.parse_args()
 c = sqlite3.connect(DB)
-rows = c.execute("""select r.id, j.id, json_extract(j.params,'$.label'), r.status, r.end_reason, r.log, j.status
+rows = c.execute("""select r.id, j.id, json_extract(j.params,'$.label'), r.status, r.end_reason, r.log, j.status,
+                    json_extract(r.hw,'$.slot'), json_extract(r.hw,'$.inferred')
                     from jobs j left join runs r on r.job_id = j.id
                     where json_extract(j.params,'$.label') like ? and j.kind in ('route', 'control') order by j.id""",
                  (a.pattern,)).fetchall()
-groups, notes, names = collections.OrderedDict(), [], []
-for run, job, label, status, end, log, jstatus in rows:
+groups, notes, names, slots = collections.OrderedDict(), [], [], set()
+for run, job, label, status, end, log, jstatus, slot, inferred in rows:
     if run is None or status == "running" or not log or not Path(log).exists():
         notes.append(f"job {job} ({label}): {'running' if status == 'running' else jstatus}"); continue
     s, text = stretches(log)
@@ -68,7 +69,9 @@ for run, job, label, status, end, log, jstatus in rows:
     if card: extra += f"; card memory median {st.median(card)} MB, max {max(card)} MB"
     if copies: extra += f"; host copies max {max(copies):.0f} MB"
     if refused: extra += f"; refusals {int(refused[-1]):,}"
-    notes.append(f"run {run} ({label}): {end}; misses {cache[-1] if cache else '?'}, without blob {blob[-1] if blob else '?'}, "
+    slot_txt = (slot or "not recorded") + (" (inferred)" if inferred else "")
+    if not why: slots.add(slot)
+    notes.append(f"run {run} ({label}): {end}; slot {slot_txt}; misses {cache[-1] if cache else '?'}, without blob {blob[-1] if blob else '?'}, "
                  f"monitor {mon[0] if mon else '?'}{extra}" + (f"  <-- NOT VALID: {', '.join(why)}" if why else ""))
     if why:
         continue
@@ -94,3 +97,6 @@ for k in names:
         print(f"  {g:<{w}}  {m:5.1f}  {d:>7}   {st.mean(p99) if p99 else float('nan'):6.1f}  "
               f"{max(worst) if worst else float('nan'):9.1f}  {max(lng) if lng else float('nan'):7.1f}   {per}")
 print("\nruns:"); [print("  " + n) for n in notes]
+if len(slots) > 1:
+    print(f"\nWARNING: the valid runs ran in different slots ({', '.join(sorted(str(x) for x in slots))}): "
+          "slot bandwidth alone moved fps 4-7% on the 5700 XT, so these arms are not comparable as they are.")

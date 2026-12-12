@@ -61,7 +61,7 @@ def db():
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
     cols = {r[1] for r in c.execute("PRAGMA table_info(runs)")}
-    for col in ("cpu_governor", "amd_profile"):
+    for col in ("cpu_governor", "amd_profile", "hw"):
         if col not in cols:
             c.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
     return c
@@ -110,6 +110,79 @@ def sudo_write(path, value):
 
 def cpu_policies():
     return sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*/scaling_governor"))
+
+
+VENDORS = {"amd": "0x1002", "nvidia": "0x10de"}
+
+
+def _read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def pci_link(dev):
+    """A PCI device's link as sysfs gives it: speed and width now, and the most it can do."""
+    d = Path("/sys/bus/pci/devices") / dev
+    return {"speed": _read(d / "current_link_speed"), "width": _read(d / "current_link_width"),
+            "max_speed": _read(d / "max_link_speed"), "max_width": _read(d / "max_link_width")}
+
+
+def gpus():
+    """Each GPU: its PCI address, name, driver and the CPU root port it hangs off. The root port's link is the
+    one that counts: an AMD card sits behind its own switch, whose link to the card always reads x16."""
+    out = []
+    for d in sorted(Path("/sys/bus/pci/devices").iterdir()):
+        cls = _read(d / "class") or ""
+        if not cls.startswith(("0x0300", "0x0302")):
+            continue
+        parts = d.resolve().parts
+        root = next((x for x in parts if re.fullmatch(r"[0-9a-f]{4}:00:[0-9a-f]{2}\.[0-9a-f]", x)), None)
+        try:
+            name = subprocess.run(["lspci", "-s", d.name], capture_output=True, text=True, timeout=5).stdout.split(": ", 1)[-1].strip()
+        except (OSError, subprocess.TimeoutExpired):
+            name = None
+        drv = (d / "driver").resolve().name if (d / "driver").exists() else None
+        out.append({"pci": d.name, "vendor": _read(d / "vendor"), "name": name, "driver": drv,
+                    "root_port": root, "slot": pci_link(root) if root else None})
+    return out
+
+
+def vulkan_icd(env):
+    """The RADV an AMD run loads, as run.sh picks it: our mesa-larp build unless LARP_SYSTEM_MESA=1."""
+    icd = Path(env.get("LARP_MESA_ICD") or ROOT / "tools-src/mesa-larp/share/vulkan/icd.d/radeon_icd.x86_64.json")
+    if env.get("LARP_SYSTEM_MESA") == "1" or not icd.exists():
+        return {"system": True}
+    try:
+        lib = Path(json.loads(icd.read_text())["ICD"]["library_path"])
+        data = lib.read_bytes()
+        ver = re.search(rb"Mesa \d+\.\d+\.\d+[^%\x00]*", data)
+        return {"json": str(icd), "library": str(lib), "sha256": hashlib.sha256(data).hexdigest()[:16],
+                "mesa": ver.group().decode(errors="replace") if ver else None}
+    except (OSError, ValueError, KeyError):
+        return {"json": str(icd), "error": "unreadable"}
+
+
+def hardware(gpu, env=None):
+    """What the run ran on, recorded with it (runs.hw, JSON): which slot each card is in and how wide that
+    slot's link is, the CPU, memory, kernel and the driver packages. `slot` sums up the run's own card."""
+    hw = {"gpus": gpus(), "kernel": os.uname().release}
+    cpu = next((l.split(":", 1)[1].strip() for l in (_read("/proc/cpuinfo") or "").splitlines() if l.startswith("model name")), None)
+    mem = next((int(l.split()[1]) // 1048576 for l in (_read("/proc/meminfo") or "").splitlines() if l.startswith("MemTotal")), None)
+    hw.update(cpu=cpu, ram_gib=mem, nvidia_driver=_read("/sys/module/nvidia/version"))
+    try:
+        r = subprocess.run(["pacman", "-Q", "mesa", "vulkan-radeon", "nvidia-utils", "linux-firmware-amdgpu", "wine"],
+                           capture_output=True, text=True, timeout=10)
+        hw["packages"] = dict(l.split(" ", 1) for l in r.stdout.splitlines() if " " in l)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if gpu == "amd":
+        hw["vulkan_icd"] = vulkan_icd(env or {})
+    mine = next((g for g in hw["gpus"] if g["vendor"] == VENDORS.get(gpu)), None)
+    if mine and mine["slot"]:
+        hw["slot"] = f"x{mine['slot']['max_width']} {mine['slot']['max_speed']} at {mine['root_port']}"
+    return hw
 
 
 def amd_profile_file():
@@ -304,6 +377,9 @@ class Watch:
             prof = next((n for n, i in names.items() if i == active), "?")
         self.c.execute("UPDATE runs SET cpu_governor=?,amd_profile=? WHERE id=?", (gov, prof, self.run))
         self.mark("tuned", f"cpu governor {gov}; amd power profile {prof or 'untouched (NVIDIA run)'}")
+        hw = hardware(self.p["gpu"], self.p.get("env", {}))
+        self.c.execute("UPDATE runs SET hw=? WHERE id=?", (json.dumps(hw), self.run))
+        self.mark("hardware", f"{self.p['gpu']} card in slot {hw.get('slot', '?')}; kernel {hw['kernel']}")
 
     def untune(self):
         if getattr(self, "ydotoold", None) is not None:
@@ -922,6 +998,19 @@ class Watch:
             if nv["mhz"] < 1000:
                 self.nv_slow = getattr(self, "nv_slow", 0) + 1
 
+    def slot_link(self):
+        """Every 30 s, the run's card's slot link now (speed and width): a link that trains below what the slot
+        can do under load (a loose card, a riser, a BIOS setting) shows here, not in the slot's maximum."""
+        if time.time() - getattr(self, "link_last", 0) < 30:
+            return
+        self.link_last = time.time()
+        if not hasattr(self, "root_port"):
+            mine = next((g for g in gpus() if g["vendor"] == VENDORS.get(self.p["gpu"])), None)
+            self.root_port = mine and mine["root_port"]
+        if self.root_port:
+            self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, self.phase or "?",
+                                                                  json.dumps({"link": pci_link(self.root_port)})))
+
     def go(self):
         try:
             self.tune()
@@ -949,6 +1038,7 @@ class Watch:
             self.read_log()
             self.read_beacon()
             self.card_clocks()
+            self.slot_link()
             self.drive()
             self.write_status()
             reason = "over-1080p" if self.over else self.done_reason()
