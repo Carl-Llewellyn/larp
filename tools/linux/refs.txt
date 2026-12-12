@@ -91,3 +91,6 @@ https://github.com/GPUOpen-Drivers/xgl
 https://github.com/GPUOpen-Tools/radeon_gpu_analyzer
 https://github.com/Oryx89/cnf
 https://github.com/skuza-oss/vodka
+https://github.com/gabztoo/LumeGX-RDNA1
+https://github.com/cicicitroen/pascal-gtx10
+https://github.com/Fabrizio-Franco1405/vesper-rdna1

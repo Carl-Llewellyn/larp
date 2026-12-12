@@ -8,6 +8,12 @@ see memory `profiling-know-game-state`.
 
 Read this section, then the "Copy queue" section at the end. Everything between is history, oldest first.
 
+**Which branch is which** (v131, vodka, the GTX 10 pack, reference repos): `docs/research/branches.md`.
+
+**Open investigation (2026-12-11): converting mesh shaders to native vertex and compute shaders** (mesh-less
+GPUs drawing natively; exe patching allowed). Plan, status and the full RE analysis:
+`~/git/larp/work/investigations/native-vertex-compute/README.md` (kept under work/: it holds decompile data).
+
 **Setup.** kermode drives makwa over ssh. Repo: makwa `~/git/larp/src`. Base for all new work: branch `perf/v131-merge` (ours + upstream
 v1.3.1-linux-rc.3, 59c797fa); branch from it. Bench:
 `tools/bench/bench.py enqueue route ...`, results in `~/git/larp/work/bench/bench.db`. Standard route: the
@@ -84,6 +90,8 @@ F10 and Shift+F9 kept).
   find out what makes theirs barrier-aware before trusting it. Several items are upstream PR numbers: first check
   which are already in our v1.3.1 base. Its figures are RTX 3070 + Windows, their own route: measure each candidate
   on our spots route (A/B), none on its claim.
+- **TODO: analyze `refs/gabztoo__LumeGX-RDNA1`** (a larp fork aimed at the RX 5700 XT, cloned 2026-12-11 at
+  16bdc88, v1.0.7; shares larp history). Not yet looked at.
 - A long recorded drive, v1.3.1 against merge1209, for the under-10 GB residency fix (#4650).
 - Two-card frame generation: one card renders, the other (monitor plugged into it) generates the in-between frames,
   as Lossless Scaling does on Windows. On makwa: the 5700 XT renders, the 1080 Ti generates (or the reverse once
