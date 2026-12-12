@@ -103,7 +103,7 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
             } else {
                 o.kind == of.kind && o.index == of.index
             };
-            (same && col >= o.col && col < o.col + o.cols).then_some((id, col - o.col))
+            (same && col >= o.col && col < o.col + o.cols).then(|| (id, col - o.col))
         })
     };
     let mut outputs: Vec<(SigElement, Src)> = Vec::new();
@@ -520,6 +520,40 @@ mod tests {
         }
         s.m.terminate(b, Term::Ret);
         assert!(barycentric_gs(&s.finish(), &pixel(emulated_inputs())).is_err());
+    }
+
+    /// A vertex output packed at a later column than the pixel input of the same semantic
+    /// starts at: no column of it matches, and looking does not compute the column's offset
+    /// in the output (`u8` subtraction, an overflow panic where overflow is checked).
+    #[test]
+    fn a_pixel_input_below_the_vertex_outputs_column_is_not_matched() {
+        let mut s = Shader::new(false);
+        s.outputs = vec![
+            element("SV_Position", 3, 4, 0, 4),
+            SigElement {
+                col: 2,
+                ..element("TEXCOORD", 0, 2, 1, 2)
+            },
+        ];
+        let b = s.entry;
+        for (out, cols) in [(0u32, 4u8), (1, 2)] {
+            for c in 0..cols {
+                let args = [
+                    s.m.i32(out),
+                    s.m.i32(0),
+                    s.m.i8(c),
+                    s.m.f32(0.5f32.to_bits()),
+                ];
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        s.m.terminate(b, Term::Ret);
+        let ps = pixel(vec![
+            element("SV_Position", 3, 4, 0, 4),
+            element("TEXCOORD", 0, 2, 1, 2),
+        ]);
+        let gs = barycentric_gs(&s.finish(), &ps).expect("geometry stage");
+        validate(&gs);
     }
 
     /// A pixel program that reads one input both interpolated and per vertex, drawn with its
