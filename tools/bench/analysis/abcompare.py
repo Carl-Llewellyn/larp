@@ -43,12 +43,13 @@ ap = argparse.ArgumentParser(); ap.add_argument("pattern"); ap.add_argument("--b
 a = ap.parse_args()
 c = sqlite3.connect(DB)
 rows = c.execute("""select r.id, j.id, json_extract(j.params,'$.label'), r.status, r.end_reason, r.log, j.status,
-                    json_extract(r.hw,'$.slot'), json_extract(r.hw,'$.inferred')
+                    json_extract(r.hw,'$.slot'), json_extract(r.hw,'$.inferred'), r.method, r.tools
                     from jobs j left join runs r on r.job_id = j.id
                     where json_extract(j.params,'$.label') like ? and j.kind in ('route', 'control') order by j.id""",
                  (a.pattern,)).fetchall()
 groups, notes, names, slots = collections.OrderedDict(), [], [], set()
-for run, job, label, status, end, log, jstatus, slot, inferred in rows:
+methods, toolsets = set(), set()
+for run, job, label, status, end, log, jstatus, slot, inferred, method, tools in rows:
     if run is None or status == "running" or not log or not Path(log).exists():
         notes.append(f"job {job} ({label}): {'running' if status == 'running' else jstatus}"); continue
     s, text = stretches(log)
@@ -70,8 +71,8 @@ for run, job, label, status, end, log, jstatus, slot, inferred in rows:
     if copies: extra += f"; host copies max {max(copies):.0f} MB"
     if refused: extra += f"; refusals {int(refused[-1]):,}"
     slot_txt = (slot or "not recorded") + (" (inferred)" if inferred else "")
-    if not why: slots.add(slot)
-    notes.append(f"run {run} ({label}): {end}; slot {slot_txt}; misses {cache[-1] if cache else '?'}, without blob {blob[-1] if blob else '?'}, "
+    if not why: slots.add(slot); methods.add(method); toolsets.add(tools or "none")
+    notes.append(f"run {run} ({label}): {end}; slot {slot_txt}; method {method or 'not recorded'}; tools {tools if tools else ('none' if method else 'not recorded')}; misses {cache[-1] if cache else '?'}, without blob {blob[-1] if blob else '?'}, "
                  f"monitor {mon[0] if mon else '?'}{extra}" + (f"  <-- NOT VALID: {', '.join(why)}" if why else ""))
     if why:
         continue
@@ -100,3 +101,8 @@ print("\nruns:"); [print("  " + n) for n in notes]
 if len(slots) > 1:
     print(f"\nWARNING: the valid runs ran in different slots ({', '.join(sorted(str(x) for x in slots))}): "
           "slot bandwidth alone moved fps 4-7% on the 5700 XT, so these arms are not comparable as they are.")
+if len(methods) > 1:
+    print(f"\nWARNING: the valid runs measured in different ways ({'; '.join(sorted(str(x) for x in methods))}).")
+if len(toolsets) > 1:
+    print(f"\nWARNING: the valid runs ran with different profilers or instrumentation ({'; '.join(sorted(toolsets))}): "
+          "each costs time, so their numbers are not comparable as they are.")

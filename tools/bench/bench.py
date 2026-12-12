@@ -61,7 +61,7 @@ def db():
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
     cols = {r[1] for r in c.execute("PRAGMA table_info(runs)")}
-    for col in ("cpu_governor", "amd_profile", "hw"):
+    for col in ("cpu_governor", "amd_profile", "hw", "method", "tools"):
         if col not in cols:
             c.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
     return c
@@ -164,13 +164,119 @@ def vulkan_icd(env):
         return {"json": str(icd), "error": "unreadable"}
 
 
+def cpu_freq():
+    """The CPU's top speed as the kernel has it (an overclock or a BIOS change shows here), per policy."""
+    pols = sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*"))
+    mx = sorted({_read(p / "cpuinfo_max_freq") for p in pols} - {None})
+    cap = sorted({_read(p / "scaling_max_freq") for p in pols} - {None})
+    return {"max_mhz": [int(x) // 1000 for x in mx], "scaling_max_mhz": [int(x) // 1000 for x in cap],
+            "driver": _read(pols[0] / "scaling_driver") if pols else None,
+            "no_turbo": _read("/sys/devices/system/cpu/intel_pstate/no_turbo")}
+
+
+def ram():
+    """Each memory stick: size, rated and configured (running) speed, part number (dmidecode, sudo)."""
+    try:
+        out = subprocess.run(["sudo", "-n", "dmidecode", "-t", "memory"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    sticks = []
+    for block in out.split("Memory Device")[1:]:
+        f = dict((k.strip(), v.strip()) for k, v in (l.split(":", 1) for l in block.splitlines() if ":" in l))
+        if not re.match(r"\d", f.get("Size", "")):
+            continue
+        sticks.append({"size": f.get("Size"), "speed": f.get("Speed"), "configured": f.get("Configured Memory Speed"),
+                       "part": f.get("Part Number"), "slot": f.get("Locator")})
+    return sticks
+
+
+def cpu_mhz_now():
+    """Each core's clock now (/proc/cpuinfo): the highest and the mean."""
+    mhz = [float(l.split(":")[1]) for l in (_read("/proc/cpuinfo") or "").splitlines() if l.startswith("cpu MHz")]
+    return {"max": round(max(mhz)), "mean": round(sum(mhz) / len(mhz))} if mhz else None
+
+
+def run_method(kind, p, env):
+    """How the run measures, in one line: the route and its spots file, a flight, a replay, a timed run."""
+    route = (env.get("LARP_ROUTE") or "watch").lower()
+    if kind == "preload":
+        return "preload (pipelines only, no measurement)"
+    if kind == "replay":
+        return f"replay {Path(p.get('script') or 'prison-replay.txt').name} (recorded input)"
+    if kind == "timed":
+        return f"timed hold {p.get('hold', '?')} s" + (" with keys" if p.get("keys") else "")
+    if route == "spots":
+        spots = Path((env.get("LARP_ROUTE_SPOTS") or "?").replace("\\", "/")).name
+        return f"route spots: {spots}, settle {env.get('LARP_ROUTE_SETTLE', 'default')} s"
+    if route == "downtown":
+        return f"route downtown: larp's flight over downtown, held {p.get('hold', '?')} s from control"
+    if route == "drive":
+        return "route drive"
+    return f"{kind}, route {route}"
+
+
+# Profilers and instrumentation: each changes timing, so a run with one is not compared with a run without.
+TOOL_ENV = {"LARP_CARD_TIMES": "larp card times", "LARP_COPY_STAMPS": "larp copy stamps",
+            "LARP_COPY_BATCHES": "larp copy batches", "LARP_D3D12_DEBUG": "D3D12 debug layer",
+            "LARP_D3D12_DRED": "D3D12 DRED", "MESA_VK_TRACE": "RADV trace (RGP)", "RADV_THREAD_TRACE": "RADV thread trace",
+            "DXVK_HUD": "DXVK HUD", "VKD3D_DEBUG": "vkd3d debug log", "VK_INSTANCE_LAYERS": "Vulkan layers",
+            "VK_LOADER_LAYERS_ENABLE": "Vulkan layers", "__GL_SYNC_TO_VBLANK": None}
+TOOL_PROCS = {"tracy-capture": "Tracy capture", "tracy-profiler": "Tracy GUI", "Tracy": "Tracy GUI",
+              "RadeonDeveloperPanel": "Radeon Developer Panel", "RadeonDeveloperServiceCLI": "Radeon Developer Service",
+              "RadeonDeveloperService": "Radeon Developer Service", "RadeonGPUProfiler": "RGP",
+              "nsys": "Nsight Systems", "ncu": "Nsight Compute", "nv-nsight-cu-cli": "Nsight Compute",
+              "ngfx": "Nsight Graphics", "gdb": "gdb", "winedbg": "winedbg", "perf": "perf", "samply": "samply",
+              "strace": "strace", "ltrace": "ltrace", "renderdoccmd": "RenderDoc", "qrenderdoc": "RenderDoc",
+              "valgrind": "valgrind"}
+
+
+def tools_asked(p, env):
+    """The profilers and instrumentation a job asks for (build, run.sh flags, switches)."""
+    out = set()
+    prof = p.get("profile", "")
+    if prof.startswith("tracy") or p.get("tracy"):
+        out.add("Tracy build" + (" + capture" if p.get("tracy") else ""))
+    if prof.startswith("diag"):
+        out.add("diagnostics build")
+    if p.get("rgp_at") is not None:
+        out.add("RGP trace")
+    for a in p.get("args", []):
+        if a in ("--perf", "--samply", "--gdb", "--tracy"):
+            out.add(a.lstrip("-"))
+    for k, name in TOOL_ENV.items():
+        v = env.get(k)
+        if name and v and v not in ("0", "off", "false"):
+            out.add(name)
+    if (w := env.get("WINEDEBUG")) and w not in ("-all", "fixme-all"):
+        out.add(f"WINEDEBUG={w}")
+    return out
+
+
+def tools_running():
+    """Profiler and debugger processes running now, by name; and any process being traced (TracerPid)."""
+    seen = set()
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        comm = _read(d / "comm") or ""
+        if comm in TOOL_PROCS:
+            seen.add(TOOL_PROCS[comm])
+        if comm.lower().startswith(("larp", "vesper", "title-main")) or (
+                comm == "main" and b"larp" in ((Path(d) / "cmdline").read_bytes() if (Path(d) / "cmdline").exists() else b"")):
+            st = _read(d / "status") or ""
+            m = re.search(r"TracerPid:\s+(\d+)", st)
+            if m and m.group(1) != "0":
+                seen.add("a debugger or tracer attached (" + (_read(f"/proc/{m.group(1)}/comm") or "?") + ")")
+    return seen
+
+
 def hardware(gpu, env=None):
     """What the run ran on, recorded with it (runs.hw, JSON): which slot each card is in and how wide that
     slot's link is, the CPU, memory, kernel and the driver packages. `slot` sums up the run's own card."""
     hw = {"gpus": gpus(), "kernel": os.uname().release}
     cpu = next((l.split(":", 1)[1].strip() for l in (_read("/proc/cpuinfo") or "").splitlines() if l.startswith("model name")), None)
     mem = next((int(l.split()[1]) // 1048576 for l in (_read("/proc/meminfo") or "").splitlines() if l.startswith("MemTotal")), None)
-    hw.update(cpu=cpu, ram_gib=mem, nvidia_driver=_read("/sys/module/nvidia/version"))
+    hw.update(cpu=cpu, ram_gib=mem, nvidia_driver=_read("/sys/module/nvidia/version"), cpu_freq=cpu_freq(), ram=ram())
     try:
         r = subprocess.run(["pacman", "-Q", "mesa", "vulkan-radeon", "nvidia-utils", "linux-firmware-amdgpu", "wine"],
                            capture_output=True, text=True, timeout=10)
@@ -378,8 +484,15 @@ class Watch:
         self.c.execute("UPDATE runs SET cpu_governor=?,amd_profile=? WHERE id=?", (gov, prof, self.run))
         self.mark("tuned", f"cpu governor {gov}; amd power profile {prof or 'untouched (NVIDIA run)'}")
         hw = hardware(self.p["gpu"], self.p.get("env", {}))
-        self.c.execute("UPDATE runs SET hw=? WHERE id=?", (json.dumps(hw), self.run))
-        self.mark("hardware", f"{self.p['gpu']} card in slot {hw.get('slot', '?')}; kernel {hw['kernel']}")
+        env = self.p.get("env", {})
+        self.method = run_method(self.kind, self.p, env)
+        self.tools_seen = tools_asked(self.p, env) | tools_running()
+        self.c.execute("UPDATE runs SET hw=?, method=?, tools=? WHERE id=?",
+                       (json.dumps(hw), self.method, ", ".join(sorted(self.tools_seen)), self.run))
+        cf, sticks = hw.get("cpu_freq") or {}, hw.get("ram") or []
+        self.mark("hardware", f"{self.p['gpu']} card in slot {hw.get('slot', '?')}; CPU max {cf.get('max_mhz')} MHz; "
+                  f"RAM {', '.join(sorted({str(x.get('configured')) for x in sticks})) or '?'}; kernel {hw['kernel']}")
+        self.mark("method", f"{self.method}; tools: {', '.join(sorted(self.tools_seen)) or 'none'}")
 
     def untune(self):
         if getattr(self, "ydotoold", None) is not None:
@@ -999,17 +1112,26 @@ class Watch:
                 self.nv_slow = getattr(self, "nv_slow", 0) + 1
 
     def slot_link(self):
-        """Every 30 s, the run's card's slot link now (speed and width): a link that trains below what the slot
-        can do under load (a loose card, a riser, a BIOS setting) shows here, not in the slot's maximum."""
+        """Every 30 s: the run's card's slot link now (speed and width: a link that trains below what the slot
+        can do under load shows here, not in the slot's maximum), the CPU clocks, and any profiler or debugger
+        that started since."""
         if time.time() - getattr(self, "link_last", 0) < 30:
             return
         self.link_last = time.time()
         if not hasattr(self, "root_port"):
             mine = next((g for g in gpus() if g["vendor"] == VENDORS.get(self.p["gpu"])), None)
             self.root_port = mine and mine["root_port"]
+        sample = {"cpu_mhz": cpu_mhz_now()}
         if self.root_port:
-            self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, self.phase or "?",
-                                                                  json.dumps({"link": pci_link(self.root_port)})))
+            sample["link"] = pci_link(self.root_port)
+        self.c.execute("INSERT INTO samples VALUES(?,?,?,?)", (self.run, time.time() - self.t0, self.phase or "?",
+                                                              json.dumps(sample)))
+        # A profiler or debugger started by hand during the run counts too.
+        new = tools_running() - getattr(self, "tools_seen", set())
+        if new:
+            self.tools_seen = getattr(self, "tools_seen", set()) | new
+            self.c.execute("UPDATE runs SET tools=? WHERE id=?", (", ".join(sorted(self.tools_seen)), self.run))
+            self.mark("tools", f"seen during the run: {', '.join(sorted(new))}")
 
     def go(self):
         try:
