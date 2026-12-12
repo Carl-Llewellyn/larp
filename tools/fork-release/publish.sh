@@ -2,7 +2,7 @@
 # Publish a release that release.sh built: push the branch and an annotated tag, then a GitHub pre-release with the
 # zips. Public and permanent: only when the user has said to publish this one.
 #
-#   tools/release/publish.sh TAG "TITLE"
+#   tools/fork-release/publish.sh TAG "TITLE"
 #     TITLE  the release title, e.g. "Fork test build vodka-1211-test1: perf-1210-test1 + vodka optimisations"
 #   Reads TREE, branch, BASE and OVERLAY from release.sh's record (larp-pkg/release-TAG.info).
 # Stops if release.sh did not finish, a test fails at the head but not at the base, the package came from another

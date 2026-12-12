@@ -1,11 +1,11 @@
 #!/bin/bash
 # Build, test and package a fork test release (Windows + Linux, FULL and UPDATE zips). Does not publish: publish.sh.
 #
-#   tools/release/release.sh TAG TREE BASE OVERLAY [SWITCH...]
+#   tools/fork-release/release.sh TAG TREE BASE OVERLAY [SWITCH...]
 #     TAG      the release tag, e.g. vodka-1211-test1 (shown in the game's window title)
 #     TREE     the worktree to build, clean, on the branch to release (e.g. ~/git/larp/wt-vodka-b on release/vodka-1211)
 #     BASE     the last release's commit: its tests run the same way, and only failures new at TREE stop publish.sh
-#     OVERLAY  the release's files beside the zips: tools/release/overlays/<name> (FORK-README.txt, INSTALL-UPDATE.txt,
+#     OVERLAY  the release's files beside the zips: tools/fork-release/overlays/<name> (FORK-README.txt, INSTALL-UPDATE.txt,
 #              notes-head.md, windows/launch.ps1 + options.ini with the release's defaults)
 #     SWITCH   LARP_* switches the exe must contain (a check that the right branch was built)
 #   SKIP_TESTS=1: reuse the last test results.

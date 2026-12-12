@@ -14,14 +14,14 @@ bug reports); only play builds compile it out.
    Windows launcher with the release's defaults as `options.ini` keys).
 3. **Build, test, package** (pauses the bench; tests run in their own prefix; about an hour with tests):
 
-       tools/release/release.sh vodka-1211-test1 ~/git/larp/wt-vodka-b 4a21a6c3 tools/release/overlays/vodka \
+       tools/fork-release/release.sh vodka-1211-test1 ~/git/larp/wt-vodka-b 4a21a6c3 tools/fork-release/overlays/vodka \
            LARP_RT_FALLBACK LARP_MESH_HOIST LARP_DEFER_LISTS LARP_HEAP_GAP
 
    The third argument is the last release's commit: its tests run too, and only failures new at the head count.
    Output: Kingston `larp-pkg/out-<tag>/` (zips, `SHA256SUMS.txt`).
 4. **Show the user** the notes and the test diff. **Publish only on their yes** (public, permanent):
 
-       tools/release/publish.sh vodka-1211-test1 "Fork test build vodka-1211-test1: perf-1210-test1 + vodka optimisations"
+       tools/fork-release/publish.sh vodka-1211-test1 "Fork test build vodka-1211-test1: perf-1210-test1 + vodka optimisations"
 
    It pushes the branch and an annotated tag over SSH and creates the pre-release with the zips.
 

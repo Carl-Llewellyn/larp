@@ -66,7 +66,7 @@ already in).
 ## Done (newest first)
 
 - 2026-12-11: docs reorganised: `docs/fork/` (this list, `START-HERE.md`, `branches.md`); `build-variant.sh`,
-  `tools/release/`, RGP helpers and `fork-gh-tend` brought into the repo.
+  `tools/fork-release/`, RGP helpers and `fork-gh-tend` brought into the repo.
 - 2026-12-11: the bench records per run: slots and links, CPU and RAM speed, kernel, drivers, RADV build
   (3ee2ffb1); method, tools (59ab9f50); full environment and game settings (b2d45f1a). Screenshot layer off (5f2dc99c).
 - 2026-12-11: 1080 Ti A/B at native 1080p, no upscaler, Series S: v131 = vodka-b (underpass 9.5 / 9.5 fps), no long

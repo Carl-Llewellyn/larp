@@ -1,7 +1,5 @@
 # AGENTS.md — Contributor & AI Agent Rules for `larpcity/larp`
 
-> **Working in the Carl-Llewellyn/larp fork?** Read [`docs/fork/START-HERE.md`](docs/fork/START-HERE.md) first: our rules, machines, branches, tools and to-do. The rules below are for what goes to upstream.
-
 Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 
 ## 1. Hard Invariants (Never Violate)

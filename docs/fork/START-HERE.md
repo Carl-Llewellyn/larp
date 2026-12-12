@@ -1,7 +1,9 @@
 # Start here: this fork, for people and agents
 
 This is the Carl-Llewellyn/larp fork's working tree. Upstream is larpcity/larp: its `AGENTS.md` and `CONTRIBUTING.md`
-are the rules for PRs and issues sent **there**. This page is everything else: what we are doing, on which machines,
+are the rules for PRs and issues sent **there**. (Upstream's root `CLAUDE.md` only imports its `AGENTS.md`; ours is
+`.claude/CLAUDE.md`. Fork-only files live in paths upstream doesn't have, `docs/fork/`, `tools/fork-*`, `tools/linux/`,
+`tools/bench/`, so merging upstream doesn't conflict on them: keep it that way.) This page is everything else: what we are doing, on which machines,
 on which branch, with which tools, and the rules of the house. Read it all once (10 minutes); after that, the
 routing table below says where to go for each kind of task.
 
@@ -14,7 +16,7 @@ routing table below says where to go for each kind of task.
 | [`../../tools/linux/README.md`](../../tools/linux/README.md) | Linux tooling: build, run, caches, perf/samply/gdb, the 1080 Ti's gaps |
 | [`../../tools/bench/analysis/README.md`](../../tools/bench/analysis/README.md) | every analysis script: what it needs, what it says |
 | [`../research/perf-plan.md`](../research/perf-plan.md) | history: every finding with the run behind it (read before re-measuring anything) |
-| [`../../tools/release/README.md`](../../tools/release/README.md) | cutting a fork release on GitHub |
+| [`../../tools/fork-release/README.md`](../../tools/fork-release/README.md) | cutting a fork release on GitHub |
 
 ## The rules of the house
 
@@ -76,7 +78,7 @@ runs before 2026-12-11 have them filled in from history, marked `inferred`.
 | debug a crash | `run.sh --gdb`; `LARP_D3D12_DRED=1` for device removals; 1080 Ti Xid 13: the leave-out pair first | `tools/linux/README.md` |
 | work on the 1080 Ti | its gaps, switches and known crash | `tools/linux/README.md` (What makes the GTX 1080 Ti run) |
 | translate one shader offline (compiler crashes) | `tools/linux/xlate-one.sh <larp.exe> <container>` | header of the script |
-| cut a release on GitHub | `tools/release/release.sh`, then (user's yes) `publish.sh` | `tools/release/README.md` |
+| cut a release on GitHub | `tools/fork-release/release.sh`, then (user's yes) `publish.sh` | `tools/fork-release/README.md` |
 | send something upstream | upstream's `AGENTS.md` and `CONTRIBUTING.md`; the stack plan | `docs/upstream/pascal-prs.md` |
 | look after the fork's issues and PRs | already automatic, hourly | `tools/fork-gh-tend/README.md` |
 | study another fork | mirrored by `tools/linux/refs.sh` into `~/git/larp/refs/` | `branches.md` (Reference repos) |
